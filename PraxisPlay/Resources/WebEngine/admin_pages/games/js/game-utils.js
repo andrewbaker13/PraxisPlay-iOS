@@ -8,13 +8,122 @@ if (typeof window !== 'undefined') {
     window._pendingGameActions = window._pendingGameActions || [];
 }
 
+// Turn-based gameplay actions routed over idempotent HTTP POST /api/game/<room>/submit/
+// so a dropped WebSocket can never lose a student's answer. Sub-second modes
+// (push_range_press, buzzer_buzz, buzzer_false_start) stay on the WebSocket fast-path.
+const HTTP_SUBMIT_ACTIONS = new Set([
+    'speed_tap',
+    'crowd_wisdom',
+    'submit_guess',
+    'word_guess_submit',
+    'line_fit_propose',
+    'line_fit_confirm',
+    'line_fit_redraw',
+    'budget_blitz_submit',
+    'buy_a_clue_purchase',
+    'buy_a_clue_submit',
+    'minority_rule_submit'
+]);
+
+async function submitGameActionHttp(action, payload) {
+    const apiBase = (typeof API_BASE !== 'undefined' && API_BASE) || (typeof window !== 'undefined' && window.API_BASE);
+    const code = (typeof roomCode !== 'undefined' && roomCode) || (typeof window !== 'undefined' && window.roomCode);
+    const pSession = (typeof playerSession !== 'undefined' && playerSession) || (typeof window !== 'undefined' && window.playerSession);
+    if (!apiBase || !code || !pSession || !pSession.id) {
+        return false;
+    }
+
+    const url = `${apiBase}/game/${code}/submit/`;
+    const body = JSON.stringify({
+        action: action,
+        player_session_id: pSession.id,
+        round_instance_id: payload.round_instance_id || null,
+        data: payload
+    });
+    const headers = {
+        'Content-Type': 'application/json',
+        'X-Player-Session-Id': String(pSession.id)
+    };
+    try {
+        const token = localStorage.getItem('token');
+        if (token) headers['Authorization'] = `Token ${token}`;
+    } catch (_) {}
+
+    const retryDelays = [400, 1000, 2000];
+    let lastError = null;
+
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+        try {
+            const resp = await fetch(url, { method: 'POST', headers: headers, body: body });
+
+            // Deploy-skew safety net: if frontend deployed before backend /submit/ route,
+            // fall back immediately to WebSocket without failing the student's tap.
+            if (resp.status === 404 || resp.status === 405) {
+                console.warn(`[GAME] HTTP /submit/ returned ${resp.status} — falling back to WebSocket`);
+                if (typeof websocket !== 'undefined' && websocket && websocket.readyState === WebSocket.OPEN) {
+                    websocket.send(JSON.stringify({ action: action, data: payload }));
+                    return true;
+                }
+                return false;
+            }
+
+            let result = {};
+            try {
+                result = await resp.json();
+            } catch (_) {
+                result = {};
+            }
+
+            // Retry transient server / throttle errors automatically
+            if ((resp.status === 429 || resp.status >= 500) && attempt < retryDelays.length) {
+                const jitter = Math.floor(Math.random() * 250);
+                await new Promise(r => setTimeout(r, retryDelays[attempt] + jitter));
+                continue;
+            }
+
+            // Replay any direct player messages returned by the game strategy
+            if (Array.isArray(result.messages) && typeof handleMessage === 'function') {
+                for (const msg of result.messages) {
+                    if (msg && msg.type) {
+                        handleMessage(msg);
+                    }
+                }
+            } else if (!resp.ok && result.error && typeof handleMessage === 'function') {
+                handleMessage({ type: 'error', code: result.code || 'rejected', message: result.error });
+            }
+            return resp.ok;
+        } catch (err) {
+            lastError = err;
+            if (attempt < retryDelays.length) {
+                const jitter = Math.floor(Math.random() * 250);
+                await new Promise(r => setTimeout(r, retryDelays[attempt] + jitter));
+                continue;
+            }
+        }
+    }
+
+    console.warn(`[GAME] HTTP submit failed after retries for '${action}':`, lastError);
+    // Belt-and-suspenders fallback: if WS happens to be open, send over WS
+    if (typeof websocket !== 'undefined' && websocket && websocket.readyState === WebSocket.OPEN) {
+        websocket.send(JSON.stringify({ action: action, data: payload }));
+        return true;
+    }
+    return false;
+}
+
+if (typeof window !== 'undefined') {
+    window.HTTP_SUBMIT_ACTIONS = HTTP_SUBMIT_ACTIONS;
+    window.submitGameActionHttp = submitGameActionHttp;
+}
+
 /**
  * Send a gameplay action, stamped with the round it belongs to.
  *
  * Optimistic & zero-drop:
  * 1. Triggers subtle haptic feedback on supported mobile devices.
- * 2. If the socket is open, dispatches immediately.
- * 3. If the socket is reconnecting, buffers the action and flushes upon open.
+ * 2. For turn-based modes in live play, submits via idempotent HTTP POST with automatic retries.
+ * 3. For sub-second modes (Push Range, Live Buzzer) or offline/dev MockWebSocket, sends over WebSocket
+ *    (or buffers if the socket is momentarily reconnecting).
  */
 function sendGameAction(action, data) {
     // 1. Instant tactile feedback on mobile
@@ -26,7 +135,22 @@ function sendGameAction(action, data) {
 
     const payload = Object.assign({ round_instance_id: typeof currentRoundInstanceId !== 'undefined' ? currentRoundInstanceId : null }, data || {});
 
-    // 2. If socket is open, send immediately
+    const isOfflineOrMock = (
+        (typeof window !== 'undefined' && (window.DEV_MODE || window.PRAXIS_OFFLINE_SOLO || window.isProjectorMode))
+        || (typeof MockWebSocket !== 'undefined' && typeof websocket !== 'undefined' && websocket instanceof MockWebSocket)
+    );
+
+    // 2. Turn-based actions go over idempotent HTTP POST (never lost to a WS drop)
+    if (!isOfflineOrMock && HTTP_SUBMIT_ACTIONS.has(action) && typeof fetch === 'function') {
+        const code = (typeof roomCode !== 'undefined' && roomCode) || (typeof window !== 'undefined' && window.roomCode);
+        const pSession = (typeof playerSession !== 'undefined' && playerSession) || (typeof window !== 'undefined' && window.playerSession);
+        if (code && pSession && pSession.id) {
+            submitGameActionHttp(action, payload);
+            return true;
+        }
+    }
+
+    // 3. Sub-second WS actions (or dev/offline mock): send immediately if open
     if (typeof websocket !== 'undefined' && websocket && websocket.readyState === WebSocket.OPEN) {
         websocket.send(JSON.stringify({
             action: action,
@@ -35,7 +159,7 @@ function sendGameAction(action, data) {
         return true;
     }
 
-    // 3. If socket is connecting or temporarily reconnecting, buffer action instead of dropping
+    // 4. If socket is connecting or temporarily reconnecting, buffer action instead of dropping
     console.warn(`[GAME] Socket not open (state: ${typeof websocket !== 'undefined' && websocket ? websocket.readyState : 'none'}); buffering '${action}'`);
     if (typeof window !== 'undefined' && window._pendingGameActions) {
         window._pendingGameActions.push({

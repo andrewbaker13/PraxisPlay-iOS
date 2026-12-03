@@ -100,45 +100,24 @@ class MockWebSocket {
                 
                 // 🚧 DEV MODE: For push_range, send periodic boundary updates
                 if (snapshot.game_type === 'push_range' && snapshot.team_assignments) {
-                    // Cooperative state shared with Solo Mode MockWebSocket.send so player taps persist
-                    this.__pushState = {
-                        leftBoundary: typeof snapshot.left_boundary === 'number' ? snapshot.left_boundary : 15,
-                        rightBoundary: typeof snapshot.right_boundary === 'number' ? snapshot.right_boundary : 85,
-                        myPresses: 0,
-                        peerPresses: {
-                            '100': 4, '101': 3, '102': 5, '103': 2,
-                            '104': 6, '105': 4, '106': 5, '107': 3, '108': 4
-                        }
-                    };
-                    if (this.__pushUpdateInterval) clearInterval(this.__pushUpdateInterval);
+                    // Simulate boundary updates every 2 seconds
+                    let leftBoundary = 0;
+                    let rightBoundary = 100;
                     const updateInterval = setInterval(() => {
-                        if (window.isRoundEnded) {
-                            clearInterval(updateInterval);
-                            return;
-                        }
-                        const st = this.__pushState;
-                        // Simulate active bots on both teams while preserving player's real presses
-                        st.leftBoundary = Math.min(st.rightBoundary - 4, st.leftBoundary + (Math.random() * 1.4));
-                        st.rightBoundary = Math.max(st.leftBoundary + 4, st.rightBoundary - (Math.random() * 1.8));
-                        Object.keys(st.peerPresses).forEach(pid => {
-                            if (Math.random() > 0.35) st.peerPresses[pid] += Math.floor(Math.random() * 3) + 1;
-                        });
-                        const playerPresses = Object.assign({}, st.peerPresses, { '999': st.myPresses });
-                        const leftTotal = (playerPresses['999'] || 0) + (playerPresses['100'] || 0) + (playerPresses['101'] || 0) + (playerPresses['102'] || 0) + (playerPresses['103'] || 0);
-                        const rightTotal = (playerPresses['104'] || 0) + (playerPresses['105'] || 0) + (playerPresses['106'] || 0) + (playerPresses['107'] || 0) + (playerPresses['108'] || 0);
-
+                        leftBoundary = Math.min(leftBoundary + Math.random() * 3, 45);
+                        rightBoundary = Math.max(rightBoundary - Math.random() * 3, 55);
+                        
+                        console.log(`🚧 MockWebSocket: Sending push_range_update (left: ${leftBoundary.toFixed(1)}%, right: ${rightBoundary.toFixed(1)}%)`);
                         this.simulateMessage({
                             type: 'push_range_update',
-                            left_boundary: parseFloat(st.leftBoundary.toFixed(2)),
-                            right_boundary: parseFloat(st.rightBoundary.toFixed(2)),
-                            player_presses: playerPresses,
+                            left_boundary: parseFloat(leftBoundary.toFixed(2)),
+                            right_boundary: parseFloat(rightBoundary.toFixed(2)),
                             team_stats: {
-                                left: { total_presses: leftTotal, players: 5 },
-                                right: { total_presses: rightTotal, players: 5 }
+                                left: { total_presses: Math.floor(leftBoundary * 10), players: 5 },
+                                right: { total_presses: Math.floor((100 - rightBoundary) * 10), players: 5 }
                             }
                         });
-                    }, 1500);
-                    this.__pushUpdateInterval = updateInterval;
+                    }, 2000);
                     
                     // Stop updates after 30 seconds (or time limit)
                     setTimeout(() => clearInterval(updateInterval), (snapshot.game_time_limit || 30) * 1000);
@@ -309,12 +288,187 @@ class MockWebSocket {
     }
 }
 
+function setConnectionStatus(mode, label) {
+    if (typeof document === 'undefined') return;
+    let pill = document.getElementById('connectionStatusPill');
+    if (!pill) {
+        const header = document.querySelector('.game-header');
+        if (!header) return;
+        pill = document.createElement('div');
+        pill.id = 'connectionStatusPill';
+        pill.setAttribute('role', 'status');
+        pill.setAttribute('aria-live', 'polite');
+        pill.style.cssText = 'display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:0.75rem;font-weight:600;white-space:nowrap;transition:all 0.2s;';
+        header.appendChild(pill);
+    }
+    const styles = {
+        live: { bg: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', dot: '#10b981', text: label || 'Live' },
+        reconnecting: { bg: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', dot: '#f59e0b', text: label || 'Reconnecting…' },
+        http: { bg: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', dot: '#3b82f6', text: label || 'Syncing…' }
+    };
+    const s = styles[mode] || styles.reconnecting;
+    pill.style.background = s.bg;
+    pill.style.color = s.color;
+    pill.style.border = s.border;
+    pill.innerHTML = `<span style="width:8px;height:8px;border-radius:50%;background:${s.dot};display:inline-block;"></span><span>${s.text}</span>`;
+}
+if (typeof window !== 'undefined') {
+    window.setConnectionStatus = setConnectionStatus;
+}
+
+function stopStateFallbackPolling() {
+    if (typeof statePollTimer !== 'undefined' && statePollTimer) {
+        clearInterval(statePollTimer);
+        statePollTimer = null;
+    }
+}
+
+function startStateFallbackPolling(intervalMs) {
+    if (typeof window !== 'undefined' && (window.DEV_MODE || window.PRAXIS_OFFLINE_SOLO)) return;
+    stopStateFallbackPolling();
+    const delay = intervalMs || 4000;
+    statePollTimer = setInterval(() => {
+        if (sessionEndedDeliberately) {
+            stopStateFallbackPolling();
+            return;
+        }
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        syncRoomState({ force: false });
+    }, delay);
+}
+
+async function syncRoomState(options) {
+    const opts = options || {};
+    const force = Boolean(opts.force);
+    if (typeof window !== 'undefined' && (window.DEV_MODE || window.PRAXIS_OFFLINE_SOLO)) return;
+    if (!roomCode || !API_BASE || typeof fetch !== 'function') return;
+    if (stateSyncInFlight && !force) return;
+
+    stateSyncInFlight = true;
+    try {
+        const params = new URLSearchParams();
+        if (playerSession && playerSession.id && !String(playerSession.id).startsWith('projector_')) {
+            params.set('player_session_id', String(playerSession.id));
+        }
+        if (!force && typeof lastKnownStateVersion === 'number' && lastKnownStateVersion >= 0) {
+            params.set('since_version', String(lastKnownStateVersion));
+            if (lastKnownPhase) params.set('since_phase', lastKnownPhase);
+        }
+
+        const resp = await fetch(`${API_BASE}/game/${roomCode}/state/?${params.toString()}`);
+        if (!resp.ok) return;
+        const snap = await resp.json();
+        if (!snap || snap.unchanged) return;
+
+        lastKnownStateVersion = typeof snap.state_version === 'number' ? snap.state_version : lastKnownStateVersion;
+        lastKnownPhase = snap.phase || lastKnownPhase;
+
+        if (Array.isArray(snap.leaderboard) && snap.leaderboard.length > 0 && typeof updateLeaderboard === 'function') {
+            updateLeaderboard(snap.leaderboard);
+        }
+        if (snap.leaderboard_visibility) {
+            lastLeaderboardVisibility = snap.leaderboard_visibility;
+        }
+
+        if (snap.phase === 'lobby') {
+            if (snap.game_type) nextGameType = snap.game_type;
+            if (!hasRenderedLiveView || window.isRoundEnded) {
+                showWaitingState(snap.game_type || nextGameType);
+            }
+            return;
+        }
+
+        if (snap.phase === 'countdown' || snap.phase === 'active') {
+            const sameRoundAlreadyShown = (
+                hasRenderedLiveView
+                && !window.isRoundEnded
+                && snap.round_instance_id
+                && currentRoundInstanceId === snap.round_instance_id
+            );
+            if (!sameRoundAlreadyShown && snap.question) {
+                hasRenderedLiveView = true;
+                lastRenderedResultsKey = null;
+                hasRenderedFinalStandings = false;
+                handleGameStart({
+                    type: 'game_started',
+                    is_resync: true,
+                    session_status: snap.session_status,
+                    game_type: snap.question.game_type || snap.game_type,
+                    question_text: snap.question.question_text,
+                    game_config: snap.question.game_config || {},
+                    image_url: snap.question.image_url || null,
+                    options: snap.question.options || [],
+                    game_time_limit: snap.game_time_limit,
+                    start_time: snap.start_time,
+                    current_round: snap.current_round,
+                    total_rounds: snap.total_rounds,
+                    round_instance_id: snap.round_instance_id,
+                    round_ends_at: snap.round_ends_at,
+                    seconds_remaining: snap.seconds_remaining,
+                    waiting_to_enter: Boolean(snap.waiting_to_enter),
+                    accepted: snap.my_submission || { submitted: false }
+                });
+            }
+            if (Array.isArray(snap.revealed_letters) && snap.revealed_letters.length > 0 && typeof handleWordGuessReveal === 'function') {
+                handleWordGuessReveal({ revealed_letters: snap.revealed_letters });
+            }
+            return;
+        }
+
+        if (snap.phase === 'results' && snap.results) {
+            hasRenderedLiveView = true;
+            lastResultsMessage = snap.results;
+            const resKey = `${snap.results.current_round || snap.current_round}:${snap.results.game_type || snap.game_type}`;
+            if (lastRenderedResultsKey !== resKey) {
+                handleUnifiedGameResults(snap.results);
+            }
+            return;
+        }
+
+        if (snap.phase === 'final_standings') {
+            hasRenderedLiveView = true;
+            if (snap.results) lastResultsMessage = snap.results;
+            if (!hasRenderedFinalStandings) {
+                showFinalStandings(snap.results || lastResultsMessage || {}, snap.leaderboard_visibility || lastLeaderboardVisibility);
+            }
+            return;
+        }
+
+        if (snap.phase === 'ended') {
+            hasRenderedLiveView = true;
+            handleGameEnd({
+                type: 'game_ended',
+                reason: snap.session_status || 'ended',
+                current_round: snap.current_round,
+                total_rounds: snap.total_rounds,
+                leaderboard: snap.leaderboard || []
+            });
+        }
+    } catch (err) {
+        console.warn('[SYNC] Room state sync failed:', err);
+    } finally {
+        stateSyncInFlight = false;
+    }
+}
+if (typeof window !== 'undefined') {
+    window.syncRoomState = syncRoomState;
+}
+
 function connectWebSocket() {
+    if (!roomCode || !playerSession || !playerSession.id) {
+        console.warn('[WS] Refusing to connect without valid roomCode and playerSession.id');
+        return;
+    }
+
     logTiming('wsConnectionStart', Date.now());
     
-    // Show initial connecting state
-    updateConnectionProgress();
-    progressMessageInterval = setInterval(updateConnectionProgress, 1000);
+    // Only show full-screen initial connecting spinner before the first live view has rendered
+    if (!hasRenderedLiveView) {
+        updateConnectionProgress();
+        progressMessageInterval = setInterval(updateConnectionProgress, 1000);
+    } else {
+        setConnectionStatus('reconnecting', 'Reconnecting…');
+    }
     
     const wsUrl = `${WS_BASE}/ws/game/${roomCode}/?session_id=${playerSession.id}`;
     console.log('Connecting to WebSocket:', wsUrl);
@@ -332,6 +486,9 @@ function connectWebSocket() {
         console.log('WebSocket connected');
         reconnectAttempts = 0;
         requestScreenWakeLock();
+        setConnectionStatus('live', 'Live');
+        // Gentle 15s safety snapshot check while WS is open
+        startStateFallbackPolling(15000);
         
         // Clear connection progress interval
         if (progressMessageInterval) {
@@ -353,13 +510,12 @@ function connectWebSocket() {
             flushPendingGameActions();
         }
         
-        // If we were waiting to enter, show that state
-        if (isWaitingToEnter) {
-            showWaitingState();
-        } else {
-            // Otherwise show generic waiting state until game starts
+        // Only show waiting state on initial connection; never wipe an active question/results screen
+        if (!hasRenderedLiveView) {
             showWaitingState();
         }
+        // Reconcile against canonical server state snapshot
+        syncRoomState({ force: true });
     };
     
     websocket.onmessage = function(e) {
@@ -378,10 +534,18 @@ function connectWebSocket() {
         // statement that the lesson ended. Treating wasClean as terminal left
         // students on a usable-looking screen whose taps reached nobody.
         if (sessionEndedDeliberately) {
+            stopStateFallbackPolling();
             return;
         }
         
-        showConnectionError();
+        // Keep the current game/results UI intact! Show a compact status pill
+        // and switch to 4s HTTP snapshot polling so the student can keep playing
+        // seamlessly while the WebSocket reconnects in the background.
+        setConnectionStatus('http', 'HTTP Sync (reconnecting…)');
+        startStateFallbackPolling(4000);
+        if (!hasRenderedLiveView) {
+            showConnectionError();
+        }
         scheduleReconnect();
     };
     
@@ -451,6 +615,8 @@ function handleMobileTabWakeup() {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;
         }
+        // Immediately sync canonical HTTP state on wakeup so student sees latest screen at once
+        syncRoomState({ force: true });
         // Jitter 100-600ms so multiple students unlocking phones don't hit Daphne simultaneously
         const jitter = Math.floor(Math.random() * 500) + 100;
         setTimeout(() => {
@@ -458,10 +624,11 @@ function handleMobileTabWakeup() {
             connectWebSocket();
         }, jitter);
     } else if (websocket.readyState === WebSocket.OPEN) {
-        // Socket still open; send lightweight ping to verify connection health
+        // Socket still open; send lightweight ping and verify canonical state
         try {
             websocket.send(JSON.stringify({ action: 'ping', data: { timestamp: Date.now() } }));
         } catch (e) {}
+        syncRoomState({ force: false });
     }
 }
 
@@ -556,11 +723,13 @@ function handleMessage(message) {
     switch (message.type) {
         case 'connection_established':
             console.log('Connection established');
-            // If we have a game type, show waiting state with that type
-            if (message.game_session && message.game_session.game_type) {
-                showWaitingState(message.game_session.game_type);
-            } else if (message.game_type) {
-                showWaitingState(message.game_type);
+            // Only paint waiting screen on initial connect — never wipe an active question/results screen
+            if (!hasRenderedLiveView) {
+                if (message.game_session && message.game_session.game_type) {
+                    showWaitingState(message.game_session.game_type);
+                } else if (message.game_type) {
+                    showWaitingState(message.game_type);
+                }
             }
             break;
             
@@ -619,9 +788,24 @@ function handleMessage(message) {
             break;
             
         case 'game_started':
+            hasRenderedLiveView = true;
+            lastRenderedResultsKey = null;
+            hasRenderedFinalStandings = false;
             handleGameStart(message);
             break;
             
+        case 'speed_tap_progress':
+            // Live participation counter for projector mode (never reveals answers or locks student buttons)
+            if (window.isProjectorMode && window.speedTapParticipation) {
+                if (message.player_id) {
+                    window.speedTapParticipation.respondedPlayers.add(message.player_id);
+                }
+                if (typeof window.updateSpeedTapParticipation === 'function') {
+                    window.updateSpeedTapParticipation();
+                }
+            }
+            break;
+
         case 'speed_tap_answer':
             // Track participation in projector mode
             if (window.isProjectorMode && window.speedTapParticipation && message.player_id) {
@@ -754,6 +938,7 @@ function handleMessage(message) {
             break;
             
         case 'game_results':
+            hasRenderedLiveView = true;
             handleUnifiedGameResults(message);
             break;
             
@@ -1566,6 +1751,7 @@ function restoreAcceptedSubmission(type, accepted) {
 
 async function handleUnifiedGameResults(message) {
     console.log('Game results:', message);
+    lastRenderedResultsKey = `${message.current_round || ''}:${message.game_type || ''}`;
     
     // 1. Mark round ended and universally cancel any active running timer loops
     window.isRoundEnded = true;
@@ -1832,7 +2018,7 @@ async function handleUnifiedGameResults(message) {
                     results.forEach(result => {
                         const rangeWidth = ((result.guess_max - result.guess_min) / (numberlineMax - numberlineMin)) * 100;
                         const rangeLeft = ((result.guess_min - numberlineMin) / (numberlineMax - numberlineMin)) * 100;
-                        const isMyGuess = (myPlayerId && (result.player_id == myPlayerId || result.player_session_id == myPlayerId)) ||
+                        const isMyGuess = (myPlayerId && (result.player_id === myPlayerId || result.player_session_id === myPlayerId)) ||
                                           (myPlayerName && result.player_name === myPlayerName);
                         if (isMyGuess) playerResultObj = result;
 
@@ -1933,8 +2119,7 @@ async function handleUnifiedGameResults(message) {
                 console.log('[PUSH RANGE DEBUG] showPushRangeResults function exists?', typeof showPushRangeResults === 'function');
                 if (typeof showPushRangeResults === 'function' && gs.chart_data) {
                     console.log('[PUSH RANGE DEBUG] Calling showPushRangeResults...');
-                    const topPad = window.__PRAXIS_IOS_NATIVE ? '12px' : '120px';
-                    gameSpecificHTML += `<div style="padding-top: ${topPad};">${showPushRangeResults(gs.chart_data)}</div>`;
+                    gameSpecificHTML += `<div style="padding-top: 120px;">${showPushRangeResults(gs.chart_data)}</div>`;
                 } else if (gs.chart_data) {
                     console.log('[PUSH RANGE] Chart data available but showPushRangeResults function not loaded');
                 }
@@ -2308,7 +2493,9 @@ let lastLeaderboardVisibility = 'always_show';
 
 function triggerShowFinalStandings() {
     console.log('🏆 triggerShowFinalStandings called');
-    if (websocket && websocket.readyState === WebSocket.OPEN) {
+    // Only authenticated host sessions may broadcast show_final_standings;
+    // student & projector views render final standings locally without triggering [AUTHZ] rejections.
+    if (window.isHostSession && websocket && websocket.readyState === WebSocket.OPEN) {
         websocket.send(JSON.stringify({
             action: 'show_final_standings',
             data: {}
@@ -2318,7 +2505,20 @@ function triggerShowFinalStandings() {
 }
 window.triggerShowFinalStandings = triggerShowFinalStandings;
 
+function _escFlairAttr(s) {
+    return String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function renderPraxisHeroFlair(heroBadge, sizePx, suppress) {
+    if (suppress || !heroBadge || !heroBadge.icon) return '';
+    if (!/^art_assets\/pixel\/[a-z0-9_@-]+\.png$/i.test(heroBadge.icon)) return '';
+    const size = parseInt(sizePx, 10) || 24;
+    const alt = _escFlairAttr(heroBadge.name || 'Hero Badge');
+    return `<img src="../../${_escFlairAttr(heroBadge.icon)}" alt="${alt}" title="${alt}" width="${size}" height="${size}" style="image-rendering:pixelated;object-fit:contain;vertical-align:middle;margin-right:6px;">`;
+}
+
 function showFinalStandings(message, leaderboardVisibility) {
+    hasRenderedFinalStandings = true;
     const gameArea = document.getElementById('gameArea');
     const isProjector = window.isProjectorMode || false;
     
@@ -2370,7 +2570,7 @@ function showFinalStandings(message, leaderboardVisibility) {
                 <h3 style="margin-bottom: ${isProjector ? '20px' : '10px'}; color: white; font-size: ${leaderboardTitleSize};">🏆 Final Leaderboard</h3>
                 ${leaderboard.slice(0, 5).map((p, i) => `
                     <div style="display: flex; justify-content: space-between; padding: ${leaderboardItemPadding}; border-bottom: 1px solid rgba(255,255,255,0.1); font-size: ${leaderboardItemSize};">
-                        <span>#${i+1} ${getDisplayName(p.player_name, i)}</span>
+                        <span>#${i+1} ${renderPraxisHeroFlair(p.hero_badge, isProjector ? 32 : 24, window.isProjectorMode && !window.projectorSettings?.showPlayerNames)}${getDisplayName(p.player_name, i)}</span>
                         <span style="font-weight: bold;">${p.score} pts</span>
                     </div>
                 `).join('')}
@@ -2439,7 +2639,7 @@ function updateLeaderboard(leaderboard) {
                 <div class="${itemClass}">
                     <div style="display: flex; align-items: center; gap: 1rem;">
                         <div class="rank ${rankClass}">${rank}</div>
-                        <div>${playerName}</div>
+                        <div>${renderPraxisHeroFlair(player.hero_badge, 24, window.isProjectorMode && !window.projectorSettings?.showPlayerNames)}${_escFlairAttr(playerName)}</div>
                     </div>
                     <div style="font-weight: 700; font-size: 1.1rem;">${player.score}</div>
                 </div>
@@ -2756,11 +2956,19 @@ async function handleInlineJoin(e) {
             warnEl.style.display = 'block';
         }
 
-        // Store sessions in sessionStorage
+        // Store sessions in sessionStorage and durable localStorage
         sessionStorage.setItem('gameSession', JSON.stringify(data.game_session));
         sessionStorage.setItem('playerSession', JSON.stringify(data.player_session));
         sessionStorage.setItem('isGuest', data.is_guest);
         sessionStorage.setItem('waitingToEnter', data.waiting_to_enter || false);
+        if (typeof savePersistedRoomSession === 'function') {
+            savePersistedRoomSession(enteredRoom, {
+                gameSession: data.game_session,
+                playerSession: data.player_session,
+                isGuest: data.is_guest,
+                waitingToEnter: data.waiting_to_enter || false
+            });
+        }
 
         // Remember name locally for convenience
         try {
@@ -2836,6 +3044,11 @@ document.addEventListener('DOMContentLoaded', () => {
     const gameHeader = document.querySelector('.game-header');
     const gameArea = document.getElementById('gameArea');
     const leaderboardEl = document.getElementById('leaderboard');
+
+    // Projector mode sets a spectator session in sessionStorage; hydrate it if needed
+    if (window.isProjectorMode && (!playerSession || !playerSession.id)) {
+        playerSession = JSON.parse(sessionStorage.getItem('playerSession') || '{}');
+    }
 
     // Check if player is already joined (e.g. from previous join or page reload)
     const hasPlayerSession = playerSession && playerSession.id;
@@ -3070,7 +3283,7 @@ function showSpeedTapDotPlot(chartData) {
     let percentileHTML = '';
     if (!isProjector && typeof playerSession !== 'undefined' && chartData.all_responses.length > 0) {
         const myResp = chartData.all_responses.find(r => 
-            (playerSession.id && (r.player_id == playerSession.id || r.player_session_id == playerSession.id)) ||
+            (playerSession.id && (r.player_id === playerSession.id || r.player_session_id === playerSession.id)) ||
             (playerSession.name && r.player_name === playerSession.name)
         );
         if (myResp && myResp.is_correct && myResp.response_time_ms) {
@@ -3180,7 +3393,7 @@ function drawSpeedTapDotPlot(canvasId, chartData) {
         // Draw incorrect (red) dots first
         bin.incorrect.forEach((resp, stackIndex) => {
             const dotY = axisY - (stackIndex + 1) * stackStep;
-            const isMyDot = (myPlayerId && (resp.player_id == myPlayerId || resp.player_session_id == myPlayerId)) ||
+            const isMyDot = (myPlayerId && (resp.player_id === myPlayerId || resp.player_session_id === myPlayerId)) ||
                             (myPlayerName && resp.player_name === myPlayerName);
             if (isMyDot && !isProjector) {
                 myDotCoords = { x: binCenterX, y: dotY, timeMs: resp.response_time_ms };
@@ -3201,7 +3414,7 @@ function drawSpeedTapDotPlot(canvasId, chartData) {
         const incorrectHeight = bin.incorrect.length;
         bin.correct.forEach((resp, stackIndex) => {
             const dotY = axisY - (incorrectHeight + stackIndex + 1) * stackStep;
-            const isMyDot = (myPlayerId && (resp.player_id == myPlayerId || resp.player_session_id == myPlayerId)) ||
+            const isMyDot = (myPlayerId && (resp.player_id === myPlayerId || resp.player_session_id === myPlayerId)) ||
                             (myPlayerName && resp.player_name === myPlayerName);
             if (isMyDot && !isProjector) {
                 myDotCoords = { x: binCenterX, y: dotY, timeMs: resp.response_time_ms };

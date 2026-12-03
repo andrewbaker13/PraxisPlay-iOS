@@ -162,7 +162,8 @@
     <link rel="stylesheet" href="../../shared/css/badge-notification.css">
 </head>
 <body>
-    <div class="join-container">
+    <a href="#main-content" class="skip-link">Skip to main content</a>
+    <main class="join-container" id="main-content">
         <div class="join-card">
             <div class="join-header">
                 <img src="../../art_assets/svg_logos/praxisplay_main_logo.svg" alt="Praxis Play" style="width: 180px; margin: 0 auto 1.5rem auto; display: block;">
@@ -235,7 +236,7 @@
                 <p><strong>💡 Tip:</strong> The room code is on your instructor's screen. Joining as a guest? Pick any display name you want!</p>
             </div>
         </div>
-    </div>
+    </main>
 
     <script src="../../shared/js/api-config.js"></script>
     <script src="../../shared/js/error_utils.js"></script>
@@ -539,11 +540,21 @@
                     showWarning(data.warning);
                 }
                 
-                // Store player session info
+                // Store player session info (both sessionStorage and durable localStorage)
                 sessionStorage.setItem('gameSession', JSON.stringify(data.game_session));
                 sessionStorage.setItem('playerSession', JSON.stringify(data.player_session));
                 sessionStorage.setItem('isGuest', data.is_guest);
                 sessionStorage.setItem('waitingToEnter', data.waiting_to_enter || false);
+                try {
+                    localStorage.setItem(`praxisPlaySession:${roomCode}`, JSON.stringify({
+                        roomCode: roomCode,
+                        gameSession: data.game_session,
+                        playerSession: data.player_session,
+                        isGuest: Boolean(data.is_guest),
+                        waitingToEnter: Boolean(data.waiting_to_enter),
+                        savedAt: Date.now()
+                    }));
+                } catch (_) {}
 
                 if (data.is_guest && data.game_session && data.game_session.game_type === 'live_buzzer') {
                     localStorage.setItem(getGuestResumeKey(roomCode), JSON.stringify({
