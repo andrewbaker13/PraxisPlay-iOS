@@ -376,9 +376,11 @@ function startBudgetBlitzTimer(seconds, startTime) {
     }
     const timerEl = document.getElementById('timer');
     const endTime = startTime + seconds * 1000;
+    window.authoritativeRoundEndsAt = endTime;
 
     function tick() {
-        const remaining = Math.max(0, Math.ceil((endTime - Date.now()) / 1000));
+        const activeEnd = window.authoritativeRoundEndsAt || endTime;
+        const remaining = Math.max(0, Math.ceil((activeEnd - Date.now()) / 1000));
         if (timerEl) {
             timerEl.textContent = remaining;
             if (remaining <= 5 && remaining > 0) {

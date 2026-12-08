@@ -357,11 +357,21 @@ async function syncRoomState(options) {
 
         const resp = await fetch(`${API_BASE}/game/${roomCode}/state/?${params.toString()}`);
         if (!resp.ok) return;
+        lastHttpSyncSucceededAt = Date.now();
         const snap = await resp.json();
         if (!snap || snap.unchanged) return;
 
         lastKnownStateVersion = typeof snap.state_version === 'number' ? snap.state_version : lastKnownStateVersion;
         lastKnownPhase = snap.phase || lastKnownPhase;
+
+        if (window.isProjectorMode) {
+            const snapPlayers = (typeof snap.player_count === 'number' && snap.player_count > 0)
+                ? snap.player_count
+                : (Array.isArray(snap.leaderboard) ? snap.leaderboard.length : 0);
+            if (snapPlayers > 0) {
+                updateProjectorPlayerCount(snapPlayers);
+            }
+        }
 
         if (Array.isArray(snap.leaderboard) && snap.leaderboard.length > 0 && typeof updateLeaderboard === 'function') {
             updateLeaderboard(snap.leaderboard);
@@ -379,6 +389,11 @@ async function syncRoomState(options) {
         }
 
         if (snap.phase === 'countdown' || snap.phase === 'active') {
+            // Never interrupt a live countdown overlay already running in the DOM
+            const overlay = typeof document !== 'undefined' ? document.getElementById('countdownOverlay') : null;
+            if (snap.phase === 'countdown' && overlay && overlay.style.display === 'flex') {
+                return;
+            }
             const sameRoundAlreadyShown = (
                 hasRenderedLiveView
                 && !window.isRoundEnded
@@ -504,6 +519,9 @@ function connectWebSocket() {
                 role: window.isProjectorMode ? 'spectator' : 'player'
             }
         }));
+        if (window.isProjectorMode) {
+            syncRoomState({ force: true });
+        }
 
         // Flush any game actions buffered during reconnect
         if (typeof flushPendingGameActions === 'function') {
@@ -555,16 +573,60 @@ function connectWebSocket() {
     };
 }
 
+let lastHttpSyncSucceededAt = 0;
+
+function updateProjectorPlayerCount(count) {
+    if (!window.isProjectorMode || !count || count <= 0) return;
+    const playerCountEl = typeof document !== 'undefined' ? document.getElementById('playerCount') : null;
+    if (playerCountEl) {
+        const current = parseInt(playerCountEl.textContent, 10) || 0;
+        if (count >= current || playerCountEl.textContent === '--') {
+            playerCountEl.textContent = count;
+            playerCountEl.style.color = '#1e293b';
+        }
+    }
+    if (window.speedTapParticipation) {
+        window.speedTapParticipation.totalPlayers = Math.max(window.speedTapParticipation.totalPlayers || 0, count);
+        if (typeof window.updateSpeedTapParticipation === 'function') {
+            window.updateSpeedTapParticipation();
+        }
+    }
+    if (window.lineFitParticipation) {
+        window.lineFitParticipation.totalPlayers = Math.max(window.lineFitParticipation.totalPlayers || 0, count);
+        if (typeof updateLineFitParticipation === 'function') {
+            updateLineFitParticipation();
+        }
+    }
+}
+
 /**
  * Reconnect with bounded exponential backoff and jitter.
- * A fixed 3s retry meant a whole class hammered the server in lockstep when a
- * room blipped.
+ * Cap at 8s so students recover within one round when Wi-Fi blips, and NEVER
+ * wipe #gameArea with showReconnectExhausted() while HTTP fallback is alive.
  */
 function scheduleReconnect() {
     if (reconnectTimer) {
         return;
     }
+    const liveRendered = typeof hasRenderedLiveView !== 'undefined' && hasRenderedLiveView;
+    const recentHttpOk = typeof lastHttpSyncSucceededAt !== 'undefined'
+        && lastHttpSyncSucceededAt > 0
+        && (Date.now() - lastHttpSyncSucceededAt) < 30000;
+    const httpFallbackHealthy = liveRendered || recentHttpOk;
     if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+        if (httpFallbackHealthy) {
+            // Campus firewall (ws_blocked) or prolonged WS drop while HTTP sync works:
+            // keep the student playing over HTTP seamlessly and quietly retry WS every 15s.
+            if (typeof setConnectionStatus === 'function') {
+                setConnectionStatus('http', 'HTTP Sync');
+            }
+            const bgDelay = 15000 + Math.floor(Math.random() * 2000);
+            reconnectTimer = setTimeout(function () {
+                reconnectTimer = null;
+                connectWebSocket();
+            }, bgDelay);
+            return;
+        }
         showReconnectExhausted();
         return;
     }
@@ -639,6 +701,12 @@ document.addEventListener('visibilitychange', () => {
 });
 
 window.addEventListener('pageshow', (event) => {
+    handleMobileTabWakeup();
+});
+
+// Reconnect immediately (with jitter) when device Wi-Fi / cellular comes back online
+window.addEventListener('online', () => {
+    lastVisibilityCheckTime = 0;
     handleMobileTabWakeup();
 });
 
@@ -794,6 +862,29 @@ function handleMessage(message) {
             handleGameStart(message);
             break;
             
+        case 'participation_update':
+            if (window.isProjectorMode) {
+                if (typeof message.total_count === 'number' && message.total_count > 0) {
+                    updateProjectorPlayerCount(message.total_count);
+                }
+                if (window.speedTapParticipation && typeof message.participated_count === 'number') {
+                    const el = document.getElementById('speedTapParticipation');
+                    if (el && message.participated_count > window.speedTapParticipation.respondedPlayers.size) {
+                        const total = Math.max(message.total_count || 0, window.speedTapParticipation.totalPlayers || 0, message.participated_count);
+                        const pct = total > 0 ? Math.round((message.participated_count / total) * 100) : 0;
+                        el.innerHTML = `
+                            <div style="font-size: 48px; font-weight: 700; color: #334155; margin: 20px 0;">
+                                ${message.participated_count} / ${total} Players Responded
+                            </div>
+                            <div style="font-size: 64px; font-weight: 800; color: #1e293b;">
+                                ${pct}%
+                            </div>
+                        `;
+                    }
+                }
+            }
+            break;
+
         case 'speed_tap_progress':
             // Live participation counter for projector mode (never reveals answers or locks student buttons)
             if (window.isProjectorMode && window.speedTapParticipation) {
@@ -1223,6 +1314,16 @@ async function handleCountdownStart(message) {
     const numberDiv = document.getElementById('countdownNumber');
     const roundInfo = document.getElementById('countdownRoundInfo');
     
+    // Stamp round identity immediately so the 15s HTTP safety poll never
+    // mistakes an in-progress countdown/round for an unrendered round.
+    hasRenderedLiveView = true;
+    lastRenderedResultsKey = null;
+    hasRenderedFinalStandings = false;
+    const incomingRoundId = (message.game_data && message.game_data.round_instance_id) || message.round_instance_id || null;
+    if (incomingRoundId) {
+        currentRoundInstanceId = incomingRoundId;
+    }
+
     // Reset round ended flag & clean up any prior timers
     window.isRoundEnded = false;
     if (typeof timerInterval !== 'undefined' && timerInterval) {
@@ -1316,6 +1417,9 @@ function handleTimerUpdate(message) {
         }
     }
 
+    // Update shared authoritative deadline so local 100ms/200ms game ticks agree
+    // with the snapped server clock instead of ping-ponging back to a stale endTime.
+    window.authoritativeRoundEndsAt = Date.now() + (serverTimeRemaining * 1000);
     timerEl.textContent = serverDisplay;
     timerEl.style.color = serverDisplay <= 10 ? '#ef4444' : '#1e293b';
 }
@@ -2534,9 +2638,10 @@ function showFinalStandings(message, leaderboardVisibility) {
     let myStats = { player_total_score: 0 };
     
     if (!isProjector && playerSession) {
-        myPosition = leaderboard.length > 0 ? leaderboard.findIndex(p => 
-            p.player_id === playerSession.id || p.player_name === playerSession.display_name
-        ) : -1;
+        myPosition = leaderboard.length > 0 ? leaderboard.findIndex(p => {
+            const entryName = p.name || p.player_name || p.display_name;
+            return p.player_id === playerSession.id || (entryName && entryName === playerSession.display_name);
+        }) : -1;
         
         myStats = message.round_stats?.player_stats?.[playerSession.id] || {
             player_total_score: playerSession.score || 0
@@ -2557,20 +2662,15 @@ function showFinalStandings(message, leaderboardVisibility) {
     
     let leaderboardHTML = '';
     if (shouldShowLeaderboard) {
-        // Apply player name masking if in projector mode
-        const getDisplayName = (name, index) => {
-            if (window.isProjectorMode && !window.projectorSettings?.showPlayerNames) {
-                return `Player ${index + 1}`;
-            }
-            return name;
-        };
+        // Show all Top 5 winner names on the Final Leaderboard podium
+        const getDisplayName = (name, index) => name || `Player ${index + 1}`;
         
         leaderboardHTML = `
             <div class="leaderboard-preview" style="margin-top: ${isProjector ? '40px' : '20px'}; background: rgba(255,255,255,0.1); padding: ${isProjector ? '30px' : '15px'}; border-radius: ${isProjector ? '16px' : '8px'};">
                 <h3 style="margin-bottom: ${isProjector ? '20px' : '10px'}; color: white; font-size: ${leaderboardTitleSize};">🏆 Final Leaderboard</h3>
                 ${leaderboard.slice(0, 5).map((p, i) => `
                     <div style="display: flex; justify-content: space-between; padding: ${leaderboardItemPadding}; border-bottom: 1px solid rgba(255,255,255,0.1); font-size: ${leaderboardItemSize};">
-                        <span>#${i+1} ${renderPraxisHeroFlair(p.hero_badge, isProjector ? 32 : 24, window.isProjectorMode && !window.projectorSettings?.showPlayerNames)}${getDisplayName(p.player_name, i)}</span>
+                        <span>#${i+1} ${renderPraxisHeroFlair(p.hero_badge, isProjector ? 32 : 24, false)}${getDisplayName(p.name || p.player_name || p.display_name, i)}</span>
                         <span style="font-weight: bold;">${p.score} pts</span>
                     </div>
                 `).join('')}

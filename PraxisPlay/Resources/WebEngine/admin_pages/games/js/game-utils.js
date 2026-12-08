@@ -33,7 +33,7 @@ async function submitGameActionHttp(action, payload) {
         return false;
     }
 
-    const url = `${apiBase}/game/${code}/submit/`;
+    const url = `${apiBase}/game/${code}/submit/?player_session_id=${encodeURIComponent(pSession.id)}`;
     const body = JSON.stringify({
         action: action,
         player_session_id: pSession.id,
@@ -41,8 +41,7 @@ async function submitGameActionHttp(action, payload) {
         data: payload
     });
     const headers = {
-        'Content-Type': 'application/json',
-        'X-Player-Session-Id': String(pSession.id)
+        'Content-Type': 'application/json'
     };
     try {
         const token = localStorage.getItem('token');

@@ -109,8 +109,8 @@ function showPushRangeGame(message, timeLimit) {
     // Left team pushes the left boundary RIGHT (closing from the left)
     // Right team pushes the right boundary LEFT (closing from the right)
     const buttonHTML = myTeam === 'left' 
-        ? '<button class="push-button left" id="pushButton"><div class="push-main">PUSH →</div><div class="push-count">#<span id="myPressCount">0</span> presses</div></button>'
-        : '<button class="push-button right" id="pushButton"><div class="push-main">← PUSH</div><div class="push-count">#<span id="myPressCount">0</span> presses</div></button>';
+        ? '<button class="push-button left" id="pushButton" style="position:relative;overflow:hidden;transition:background 0.15s,box-shadow 0.15s,transform 0.08s;"><div class="push-main">PUSH →</div><div class="push-count">#<span id="myPressCount">0</span> presses</div><div id="pushHeatLabel" style="font-size:0.75rem;font-weight:700;margin-top:6px;opacity:0.9;min-height:1.1em;">Tap steady — watch heat</div><div style="position:absolute;left:0;right:0;bottom:0;height:6px;background:rgba(0,0,0,0.2);"><div id="pushHeatFill" style="height:100%;width:0%;background:#fde047;transition:width 0.12s,background 0.15s;"></div></div></button>'
+        : '<button class="push-button right" id="pushButton" style="position:relative;overflow:hidden;transition:background 0.15s,box-shadow 0.15s,transform 0.08s;"><div class="push-main">← PUSH</div><div class="push-count">#<span id="myPressCount">0</span> presses</div><div id="pushHeatLabel" style="font-size:0.75rem;font-weight:700;margin-top:6px;opacity:0.9;min-height:1.1em;">Tap steady — watch heat</div><div style="position:absolute;left:0;right:0;bottom:0;height:6px;background:rgba(0,0,0,0.2);"><div id="pushHeatFill" style="height:100%;width:0%;background:#fde047;transition:width 0.12s,background 0.15s;"></div></div></button>';
     
     document.getElementById('gameArea').innerHTML = `
         <div class="push-range-area">
@@ -168,24 +168,20 @@ function showPushRangeGame(message, timeLimit) {
     // Attach event handlers for speed tapping (each click/tap counts once)
     const pushBtn = document.getElementById('pushButton');
     if (pushBtn) {
-        let lastTouchTapTime = 0;
-
         // Prevent default to avoid unwanted behavior
         pushBtn.addEventListener('mousedown', (e) => {
             e.preventDefault();
         });
         
-        // Mouse click - single press per click (ignore synthetic click right after touchend)
+        // Mouse click - single press per click
         pushBtn.addEventListener('click', (e) => {
             e.preventDefault();
-            if (Date.now() - lastTouchTapTime < 350) return;
             registerPress();
         });
         
         // Touch tap - single press per tap
         pushBtn.addEventListener('touchend', (e) => {
             e.preventDefault();
-            lastTouchTapTime = Date.now();
             registerPress();
         });
         
@@ -199,13 +195,52 @@ function showPushRangeGame(message, timeLimit) {
     }
 }
 
+function updatePushButtonHeat(count) {
+    const pushBtn = document.getElementById('pushButton');
+    const heatFill = document.getElementById('pushHeatFill');
+    const heatLabel = document.getElementById('pushHeatLabel');
+    if (!pushBtn || cooldownActive) return;
+
+    const pct = Math.min(100, Math.round((count / 4) * 100));
+    if (heatFill) {
+        heatFill.style.width = `${pct}%`;
+        if (count >= 4) {
+            heatFill.style.background = '#ef4444';
+        } else if (count === 3) {
+            heatFill.style.background = '#f97316';
+        } else if (count === 2) {
+            heatFill.style.background = '#facc15';
+        } else {
+            heatFill.style.background = '#86efac';
+        }
+    }
+
+    if (count >= 4) {
+        pushBtn.style.boxShadow = '0 0 0 4px rgba(239,68,68,0.65), 0 0 24px rgba(239,68,68,0.85)';
+        pushBtn.style.filter = 'saturate(1.35) brightness(1.06)';
+        if (heatLabel) heatLabel.textContent = '🔥 OVERHEAT IMMINENT — pause!';
+    } else if (count === 3) {
+        pushBtn.style.boxShadow = '0 0 0 3px rgba(249,115,22,0.55), 0 0 16px rgba(249,115,22,0.65)';
+        pushBtn.style.filter = 'saturate(1.2)';
+        if (heatLabel) heatLabel.textContent = '🌡️ Heating up…';
+    } else if (count === 2) {
+        pushBtn.style.boxShadow = '0 0 0 2px rgba(250,204,21,0.45)';
+        pushBtn.style.filter = '';
+        if (heatLabel) heatLabel.textContent = 'Warm — pace your taps';
+    } else {
+        pushBtn.style.boxShadow = '';
+        pushBtn.style.filter = '';
+        if (heatLabel) heatLabel.textContent = 'Tap steady — watch heat';
+    }
+}
+
 function registerPress() {
     // Check if cooldown is active
     if (cooldownActive) {
         return; // Ignore press during cooldown
     }
     
-    // Track rapid pressing (14 presses in 1 second = anti-autoclicker cooldown)
+    // Track rapid pressing (5 presses in 1 second = cooldown)
     rapidPressCount++;
     
     // Start window timer on first press
@@ -213,14 +248,17 @@ function registerPress() {
         rapidPressWindow = setTimeout(() => {
             rapidPressCount = 0;
             rapidPressWindow = null;
+            updatePushButtonHeat(0);
         }, 1000);
     }
     
     // Check if exceeded limit
-    if (rapidPressCount >= 14) {
+    if (rapidPressCount >= 5) {
         activateCooldown();
         return;
     }
+
+    updatePushButtonHeat(rapidPressCount);
     
     pendingPresses++;
     myPressCount++;
@@ -269,9 +307,10 @@ function activateCooldown() {
     const pushBtn = document.getElementById('pushButton');
     if (pushBtn) {
         pushBtn.disabled = true;
-        pushBtn.style.opacity = '0.5';
+        pushBtn.style.opacity = '0.7';
         pushBtn.style.cursor = 'not-allowed';
-        pushBtn.innerHTML = myTeam === 'left' ? '⚠️ COOL DOWN!' : '⚠️ COOL DOWN!';
+        pushBtn.style.boxShadow = '0 0 0 4px rgba(239,68,68,0.8)';
+        pushBtn.innerHTML = '<div class="push-main">🔥 OVERHEATED!</div><div class="push-count">Cooling down (2s)…</div>';
     }
     
     // Countdown display
@@ -302,9 +341,10 @@ function deactivateCooldown() {
         pushBtn.disabled = false;
         pushBtn.style.opacity = '1';
         pushBtn.style.cursor = 'pointer';
-        pushBtn.innerHTML = myTeam === 'left' 
-            ? `<div class="push-main">PUSH →</div><div class="push-count">#<span id="myPressCount">${myPressCount}</span> presses</div>`
-            : `<div class="push-main">← PUSH</div><div class="push-count">#<span id="myPressCount">${myPressCount}</span> presses</div>`;
+        pushBtn.style.boxShadow = '';
+        pushBtn.style.filter = '';
+        const label = myTeam === 'left' ? 'PUSH →' : '← PUSH';
+        pushBtn.innerHTML = `<div class="push-main">${label}</div><div class="push-count">#<span id="myPressCount">${myPressCount}</span> presses</div><div id="pushHeatLabel" style="font-size:0.75rem;font-weight:700;margin-top:6px;opacity:0.9;min-height:1.1em;">Tap steady — watch heat</div><div style="position:absolute;left:0;right:0;bottom:0;height:6px;background:rgba(0,0,0,0.2);"><div id="pushHeatFill" style="height:100%;width:0%;background:#fde047;transition:width 0.12s,background 0.15s;"></div></div>`;
     }
 }
 
