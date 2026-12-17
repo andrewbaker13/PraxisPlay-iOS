@@ -363,6 +363,9 @@ async function syncRoomState(options) {
 
         lastKnownStateVersion = typeof snap.state_version === 'number' ? snap.state_version : lastKnownStateVersion;
         lastKnownPhase = snap.phase || lastKnownPhase;
+        if (typeof snap.total_rounds === 'number' && snap.total_rounds > knownTotalRounds) {
+            knownTotalRounds = snap.total_rounds;
+        }
 
         if (window.isProjectorMode) {
             const snapPlayers = (typeof snap.player_count === 'number' && snap.player_count > 0)
@@ -574,6 +577,7 @@ function connectWebSocket() {
 }
 
 let lastHttpSyncSucceededAt = 0;
+let knownTotalRounds = 1;
 
 function updateProjectorPlayerCount(count) {
     if (!window.isProjectorMode || !count || count <= 0) return;
@@ -1149,10 +1153,14 @@ function handleMessage(message) {
             console.log('[BUZZER] Buzzer enabled by host');
             break;
             
-        case 'buzzer_state_update':
-            if (typeof updateBuzzerState === 'function') {
-                updateBuzzerState(message);
+        case 'buzzer_state':
+            if (typeof handleBuzzerState === 'function') {
+                handleBuzzerState(message);
             }
+            break;
+
+        case 'buzzer_state_update':
+            // Host-side broadcast; student devices receive targeted 'buzzer_state' messages.
             break;
 
         case 'buzzer_roster_update':
@@ -1847,10 +1855,6 @@ function restoreAcceptedSubmission(type, accepted) {
     } else {
         return; // push_range has nothing to lock
     }
-
-    if (feedback) {
-        feedback.innerHTML = `<div style="color:#10b981;">✅ ${note}</div>`;
-    }
 }
 
 async function handleUnifiedGameResults(message) {
@@ -1876,8 +1880,12 @@ async function handleUnifiedGameResults(message) {
         }
     }
     
-    // Determine if this is the final round
-    const isFinalRound = message.current_round >= message.total_rounds;
+    // Determine if this is the final round (latch knownTotalRounds so a partial
+    // message lacking total_rounds never flashes a single-round "Game Over!" screen)
+    const effectiveTotalRounds = Math.max(Number(message.total_rounds) || 1, knownTotalRounds || 1);
+    if (effectiveTotalRounds > knownTotalRounds) knownTotalRounds = effectiveTotalRounds;
+    message = { ...message, total_rounds: effectiveTotalRounds };
+    const isFinalRound = (Number(message.current_round) || 1) >= effectiveTotalRounds;
     const hasMoreRounds = !isFinalRound;
 
     // Budget Blitz and Buy a Clue render their own debrief: both compare the
@@ -2663,7 +2671,12 @@ function showFinalStandings(message, leaderboardVisibility) {
     let leaderboardHTML = '';
     if (shouldShowLeaderboard) {
         // Show all Top 5 winner names on the Final Leaderboard podium
-        const getDisplayName = (name, index) => name || `Player ${index + 1}`;
+        const getDisplayName = (name, index) => {
+            if (isProjector && window.projectorSettings && window.projectorSettings.showPlayerNames === false && typeof window.getDisplayName === 'function') {
+                return window.getDisplayName(name || `Player ${index + 1}`, index);
+            }
+            return name || `Player ${index + 1}`;
+        };
         
         leaderboardHTML = `
             <div class="leaderboard-preview" style="margin-top: ${isProjector ? '40px' : '20px'}; background: rgba(255,255,255,0.1); padding: ${isProjector ? '30px' : '15px'}; border-radius: ${isProjector ? '16px' : '8px'};">
@@ -2724,34 +2737,64 @@ function updateLeaderboard(leaderboard) {
         const playerSessionData = JSON.parse(sessionStorage.getItem('playerSession') || '{}');
         const currentPlayerId = playerSessionData.id;
         
-        // Build leaderboard HTML
-        let html = '';
-        leaderboard.forEach((player, index) => {
-            const rank = index + 1;
-            // Support both backend format (name, player_id) and dev mode format (player_name, player_id)
-            const playerName = player.player_name || player.name || 'Unknown';
+        // Build leaderboard HTML:
+        // On student phones (!isProjectorMode), show a compact Top 3 + the student's
+        // own rank in the 4th slot if they are outside Top 3 (or Top 4 if inside Top 3),
+        // so a 100-student class never forces endless scrolling on a phone.
+        const renderRow = (player, index) => {
+            const rank = player.rank || (index + 1);
+            const rawName = player.player_name || player.name || player.display_name || 'Unknown';
+            const playerName = (window.isProjectorMode && typeof window.getDisplayName === 'function')
+                ? window.getDisplayName(rawName, index)
+                : rawName;
             const playerId = player.player_id;
-            const isOwnPlayer = playerId === currentPlayerId;
+            const isOwnPlayer = (playerId != null && playerId === currentPlayerId)
+                || (playerSessionData.display_name && rawName === playerSessionData.display_name);
             const rankClass = rank === 1 ? 'first' : rank === 2 ? 'second' : rank === 3 ? 'third' : '';
             const itemClass = isOwnPlayer ? 'leaderboard-item own' : 'leaderboard-item';
-            
-            html += `
+            const ownTag = isOwnPlayer && !window.isProjectorMode ? ' <span style="font-size:0.8em;opacity:0.85;">(You)</span>' : '';
+            return `
                 <div class="${itemClass}">
                     <div style="display: flex; align-items: center; gap: 1rem;">
                         <div class="rank ${rankClass}">${rank}</div>
-                        <div>${renderPraxisHeroFlair(player.hero_badge, 24, window.isProjectorMode && !window.projectorSettings?.showPlayerNames)}${_escFlairAttr(playerName)}</div>
+                        <div>${renderPraxisHeroFlair(player.hero_badge, 24, window.isProjectorMode && !window.projectorSettings?.showPlayerNames)}${_escFlairAttr(playerName)}${ownTag}</div>
                     </div>
                     <div style="font-weight: 700; font-size: 1.1rem;">${player.score}</div>
                 </div>
             `;
-        });
+        };
+
+        let html = '';
+        if (!window.isProjectorMode && leaderboard.length > 4) {
+            const ownIndex = leaderboard.findIndex(p =>
+                (p.player_id != null && p.player_id === currentPlayerId)
+                || (playerSessionData.display_name && (p.name === playerSessionData.display_name || p.player_name === playerSessionData.display_name || p.display_name === playerSessionData.display_name))
+            );
+            if (ownIndex >= 3) {
+                leaderboard.slice(0, 3).forEach((p, idx) => { html += renderRow(p, idx); });
+                html += `<div style="text-align:center;color:#94a3b8;font-size:0.85rem;padding:4px 0;letter-spacing:0.2em;">•••</div>`;
+                html += renderRow(leaderboard[ownIndex], ownIndex);
+            } else {
+                leaderboard.slice(0, 4).forEach((p, idx) => { html += renderRow(p, idx); });
+            }
+        } else {
+            leaderboard.forEach((player, index) => {
+                html += renderRow(player, index);
+            });
+        }
         
         leaderboardList.innerHTML = html;
     }
     
     // Update header score and rank from leaderboard
-    if (playerSession && playerSession.display_name) {
-        const myEntry = leaderboard.find(entry => entry.name === playerSession.display_name);
+    if (playerSession && (playerSession.display_name || playerSession.id != null)) {
+        const myEntry = leaderboard.find(entry => {
+            const entryName = entry.player_name || entry.name || entry.display_name;
+            if (playerSession.display_name && entryName) {
+                return entryName === playerSession.display_name;
+            }
+            return entry.player_id != null && playerSession.id != null && String(entry.player_id) === String(playerSession.id);
+        });
         if (myEntry) {
             const scoreEl = document.getElementById('playerScore');
             const rankEl = document.getElementById('playerRank');
@@ -2765,6 +2808,17 @@ function updateLeaderboard(leaderboard) {
             }
         }
     }
+}
+
+if (typeof window !== 'undefined') {
+    window.updateLeaderboardDisplay = function() {
+        if (Array.isArray(latestLeaderboard) && latestLeaderboard.length > 0) {
+            updateLeaderboard(latestLeaderboard);
+        }
+        if (hasRenderedFinalStandings) {
+            showFinalStandings(lastResultsMessage || {}, lastLeaderboardVisibility);
+        }
+    };
 }
 
 function handleGameEnd(message) {
@@ -2785,8 +2839,9 @@ function handleGameEnd(message) {
     }
 
     // Check if this is an intermediate round in a multi-round game
-    const totalRounds = message.total_rounds || 1;
-    const currentRound = message.current_round || 1;
+    const totalRounds = Math.max(Number(message.total_rounds) || 1, knownTotalRounds || 1);
+    if (totalRounds > knownTotalRounds) knownTotalRounds = totalRounds;
+    const currentRound = Number(message.current_round) || 1;
     
     // If we have round stats or game_specific, show the summary banner instead of skipping to game over
     if (message.round_stats || message.game_specific) {

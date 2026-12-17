@@ -262,8 +262,14 @@
                         <h3 class="step-title">2. Build the Praxis Play session</h3>
 
                         <div class="form-group">
-                            <label for="courseSelect">Course <small>(optional: needed for student tracking and analytics)</small></label>
-                            <select id="courseSelect">
+                            <div style="display: flex; align-items: baseline; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap;">
+                                <label for="courseSelect" style="margin-bottom: 0;">Course <small>(optional: needed for student tracking and analytics)</small></label>
+                                <label id="showAllCoursesWrap" style="display: none; font-weight: 500; font-size: 0.85rem; color: #475569; cursor: pointer; margin-bottom: 0; user-select: none;">
+                                    <input type="checkbox" id="showAllCoursesToggle" style="margin-right: 0.35rem; vertical-align: middle;">
+                                    <span id="showAllCoursesLabel">Show all instructors' courses</span>
+                                </label>
+                            </div>
+                            <select id="courseSelect" style="margin-top: 0.35rem;">
                                 <option value="">No course - Open to all (guest mode)</option>
                             </select>
                             <p class="form-hint">Tie the session to a course and enrolled students' scores flow into their analytics. Leave it open for a guest session.</p>
@@ -395,7 +401,7 @@
                     <div class="side-links">
                         <a href="game-template-builder.html">🎯 Templates</a>
                         <a href="game-question-builder.html">🎮 Questions</a>
-                        <a href="admin-games.html">📋 Sessions &amp; exports</a>
+                        <a href="../admin-games.html">📋 Sessions &amp; exports</a>
                         <a href="game-history.html">📜 Game history</a>
                     </div>
                 </aside>
@@ -439,6 +445,7 @@
                         <div class="status-card">
                             <h3>Players</h3>
                             <div class="value" id="playerCount">0</div>
+                            <small id="playerCountDetail"></small>
                         </div>
                         <div class="status-card">
                             <h3>Participation</h3>
@@ -535,6 +542,7 @@
         </div>
     </div>
     <script src="../../shared/js/api-config.js"></script>
+    <script src="../../shared/js/toast_utils.js"></script>
     <script>
         // Config loaded from api-config.js
         const API_BASE = window.API_BASE;
@@ -575,12 +583,16 @@
         const copyRoomCodeBtn = document.getElementById('copyRoomCodeBtn');
         
         if (!token) {
-            ToastUtils.warning('Please log in first');
+            try { sessionStorage.setItem('auth_message', 'Please log in first'); } catch (e) {}
+            if (window.ToastUtils && typeof ToastUtils.warning === 'function') {
+                ToastUtils.warning('Please log in first');
+            }
             window.location.href = '../login.html';
         }
 
         // Check for active game on page load (persistence on refresh)
         window.addEventListener('DOMContentLoaded', async function() {
+            if (!token) return;
             // A Resume click arrives as ?room_code=; a plain refresh falls back to the room saved on create.
             const savedRoomCode = new URLSearchParams(window.location.search).get('room_code')
                 || localStorage.getItem('active_game_room_code');
@@ -804,90 +816,116 @@
             });
         }
 
-        // Load courses
+        // Load courses (default to user's own courses; superusers/staff with access to other courses get an opt-in toggle)
+        let _allLoadedCourses = [];
+
+        function renderCourseOptions(showAll) {
+            const select = document.getElementById('courseSelect');
+            if (!select) return;
+            const prevValue = select.value;
+            const myCourses = _allLoadedCourses.filter(c => c.is_owner);
+            const otherCourses = _allLoadedCourses.filter(c => !c.is_owner);
+
+            let html = '<option value="">No course - Open to all (guest mode)</option>';
+            if (!showAll && myCourses.length > 0) {
+                myCourses.forEach(course => {
+                    html += `<option value="${course.id}">${escapeHtml(course.name)}</option>`;
+                });
+            } else if (myCourses.length > 0 && otherCourses.length > 0) {
+                html += '<optgroup label="My courses">';
+                myCourses.forEach(course => {
+                    html += `<option value="${course.id}">${escapeHtml(course.name)}</option>`;
+                });
+                html += '</optgroup><optgroup label="All other courses">';
+                otherCourses.forEach(course => {
+                    const ownerTag = course.course_owner_name || course.instructor || '';
+                    const label = ownerTag ? `${course.name} — ${ownerTag}` : course.name;
+                    html += `<option value="${course.id}">${escapeHtml(label)}</option>`;
+                });
+                html += '</optgroup>';
+            } else {
+                _allLoadedCourses.forEach(course => {
+                    html += `<option value="${course.id}">${escapeHtml(course.name)}</option>`;
+                });
+            }
+
+            select.innerHTML = html;
+            if (prevValue && Array.from(select.options).some(o => o.value === prevValue)) {
+                select.value = prevValue;
+            }
+        }
+
         async function loadCourses() {
             try {
                 const response = await fetch(`${API_BASE}/courses/`, {
                     headers: {'Authorization': `Token ${token}`}
                 });
                 const courses = await response.json();
-                
-                const select = document.getElementById('courseSelect');
-                select.innerHTML = '<option value="">No course - Open to all (guest mode)</option>';
-                courses.forEach(course => {
-                    select.innerHTML += `<option value="${course.id}">${escapeHtml(course.name)}</option>`;
-                });
+                _allLoadedCourses = Array.isArray(courses) ? courses : [];
+
+                const myCourses = _allLoadedCourses.filter(c => c.is_owner);
+                const otherCourses = _allLoadedCourses.filter(c => !c.is_owner);
+                const toggleWrap = document.getElementById('showAllCoursesWrap');
+                const toggle = document.getElementById('showAllCoursesToggle');
+                const toggleLabel = document.getElementById('showAllCoursesLabel');
+
+                if (toggleWrap && toggle && myCourses.length > 0 && otherCourses.length > 0) {
+                    toggleWrap.style.display = 'inline-flex';
+                    if (toggleLabel) {
+                        toggleLabel.textContent = `Show all instructors' courses (${otherCourses.length} more)`;
+                    }
+                    if (!toggle.dataset.bound) {
+                        toggle.dataset.bound = '1';
+                        toggle.addEventListener('change', () => renderCourseOptions(toggle.checked));
+                    }
+                    renderCourseOptions(toggle.checked);
+                } else {
+                    if (toggleWrap) toggleWrap.style.display = 'none';
+                    renderCourseOptions(true);
+                }
             } catch (error) {
                 console.error('Error loading courses:', error);
                 document.getElementById('courseSelect').innerHTML = '<option value="">Error loading courses</option>';
             }
         }
 
-        const UNIVERSAL_HOST_TEMPLATES = [
-            {
-                id: 'universal-starter-warmup',
-                name: 'Marketing Analytics Warmup & Intuition',
-                description: 'Fast 8-minute classroom competition covering correlation vs causation, survey biases, and metric calculation.',
-                question_count: 6,
-                is_universal: true,
-                created_by_username: 'MktPraxis Curriculum Team'
-            },
-            {
-                id: 'universal-pricing-shootout',
-                name: 'Pricing Strategy & Elasticity Shootout',
-                description: 'Real-time price sensitivity estimates, push-range margin bets, and visual demand curve fitting.',
-                question_count: 6,
-                is_universal: true,
-                created_by_username: 'MktPraxis Curriculum Team'
-            },
-            {
-                id: 'universal-ab-testing-sprint',
-                name: 'A/B Testing & Causal Inference Sprint',
-                description: 'Fast-paced intuition drills on statistical significance, sample size power, and false-discovery rate.',
-                question_count: 5,
-                is_universal: true,
-                created_by_username: 'MktPraxis Curriculum Team'
-            }
-        ];
-
-        // Load game templates
+        // Load game templates (only persisted backend templates; no unhostable client stubs)
         async function loadTemplates() {
+            const select = document.getElementById('templateSelect');
             try {
-                let templates = [];
-                try {
-                    const response = await fetch(`${API_BASE}/game/templates/`, {
-                        headers: {'Authorization': `Token ${token}`}
-                    });
-                    if (response.ok) {
-                        templates = await response.json();
-                    }
-                } catch (e) {
-                    console.warn('Fallback to universal templates:', e);
+                const response = await fetch(`${API_BASE}/game/templates/`, {
+                    headers: {'Authorization': `Token ${token}`}
+                });
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}`);
                 }
-                
-                // Merge universal templates
-                const existingNames = new Set((templates || []).map(t => (t.name || '').toLowerCase()));
-                const universalsToAdd = UNIVERSAL_HOST_TEMPLATES.filter(ut => !existingNames.has(ut.name.toLowerCase()));
-                const allTemplates = [...universalsToAdd, ...(templates || [])];
-                
-                const select = document.getElementById('templateSelect');
+                const data = await response.json();
+                const allTemplates = Array.isArray(data) ? data : [];
+
+                if (allTemplates.length === 0) {
+                    select.innerHTML = '<option value="">No templates yet — create one first</option>';
+                    return;
+                }
+
                 select.innerHTML = '<option value="">Select a template...</option>';
                 allTemplates.forEach(template => {
                     const universalBadge = template.is_universal ? ' 🌐' : '';
-                    const cloneAttr = template.is_universal ? ` data-is-universal="true"` : '';
+                    const cloneAttr = template.is_universal ? ' data-is-universal="true"' : '';
                     select.innerHTML += `<option value="${template.id}"${cloneAttr}>${escapeHtml(template.name)}${universalBadge} (${template.question_count} minigames)</option>`;
                 });
 
                 // Auto-select template if passed via URL query params (?template_id=... or ?template=...)
                 const urlParams = new URLSearchParams(window.location.search);
                 const preselectId = urlParams.get('template_id') || urlParams.get('template');
-                if (preselectId) {
+                if (preselectId && Array.from(select.options).some(opt => opt.value === String(preselectId))) {
                     select.value = preselectId;
                     select.dispatchEvent(new Event('change'));
                 }
             } catch (error) {
                 console.error('Error loading templates:', error);
-                document.getElementById('templateSelect').innerHTML = '<option value="">Error loading templates</option>';
+                if (select) {
+                    select.innerHTML = '<option value="">Error loading templates</option>';
+                }
             }
         }
 
@@ -1014,39 +1052,28 @@
             }
             const defaultSeconds = parseInt(document.getElementById('timeOverride').value, 10) || 20;
             const pace = (n) => Math.max(1, Math.round(n / 60));
-            // A universal template seeded on the client has no question list until it is cloned.
-            const localUniversal = UNIVERSAL_HOST_TEMPLATES.find(t => String(t.id) === String(templateId));
-            if (localUniversal) {
-                const questionCount = localUniversal.question_count || 6;
-                details.innerHTML = `
-                    <div class="tpl-head"><strong>${escapeHtml(localUniversal.name)}</strong> <span class="tpl-badge">🌐 Universal</span>
-                        <span class="muted small">${questionCount} mini-games · about ${pace(questionCount * (defaultSeconds + 15))} min · by ${escapeHtml(localUniversal.created_by_username || 'MktPraxis Curriculum Team')}</span></div>
-                    <p class="small">${escapeHtml(localUniversal.description)}</p>
-                    <p class="muted small">Clone it to see and edit the individual mini-games.</p>
-                    <button type="button" class="btn btn-ghost btn-sm" onclick="cloneTemplate(${jsArg(localUniversal.id)}, ${jsArg(localUniversal.name)})">📋 Clone to my templates</button>
-                `;
-                preview.style.display = 'block';
-                return;
-            }
             try {
                 const response = await fetch(`${API_BASE}/game/templates/${templateId}/`, {
                     headers: {'Authorization': `Token ${token}`}
                 });
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}`);
+                }
                 const template = await response.json();
                 const questions = template.questions || [];
                 const questionCount = template.question_count || questions.length;
                 const seconds = questions.reduce((sum, q) => sum + questionSeconds(q, defaultSeconds) + 15, 0);
                 const minutes = questionCount ? pace(seconds) : 0;
                 const badge = template.is_universal ? ' <span class="tpl-badge">🌐 Universal</span>' : '';
-                const cloneButton = template.is_universal
+                const actionButton = template.is_universal
                     ? `<button type="button" class="btn btn-ghost btn-sm" onclick="cloneTemplate(${jsArg(template.id)}, ${jsArg(template.name)})">📋 Clone to my templates</button>`
-                    : '';
+                    : `<a class="btn btn-ghost btn-sm" href="game-template-builder.html?template_id=${encodeURIComponent(template.id)}">✏️ Edit template</a>`;
                 details.innerHTML = `
                     <div class="tpl-head"><strong>${escapeHtml(template.name)}</strong>${badge}
                         <span class="muted small">${questionCount} mini-game${questionCount === 1 ? '' : 's'} · about ${minutes} min · by ${escapeHtml(template.created_by_username || 'Unknown')}</span></div>
                     ${template.description ? `<p class="small">${escapeHtml(template.description)}</p>` : ''}
                     ${renderTemplateQuestionList(questions, defaultSeconds)}
-                    ${cloneButton}
+                    ${actionButton}
                 `;
                 preview.style.display = 'block';
             } catch (error) {
@@ -1063,8 +1090,8 @@
             const guestPassword = guestPasswordInput ? guestPasswordInput.value : '';
             const templateId = document.getElementById('templateSelect').value;
             
-            if (!templateId) {
-                ToastUtils.warning('Please select a template');
+            if (!templateId || !/^\d+$/.test(String(templateId).trim())) {
+                ToastUtils.warning('Please select a valid saved template');
                 return;
             }
             
@@ -1209,6 +1236,16 @@
                 if (!confirmed) return;
             }
             
+            clearAutoAdvanceTimers();
+
+            // Auto-open Projector View on Round 1 start (inside user click gesture so browsers allow it)
+            if ((gameSession.current_round || 1) === 1 && (!projectorWindowRef || projectorWindowRef.closed)) {
+                const opened = openProjectorView({ silent: true });
+                if (!opened) {
+                    showToast('Tip: Click "Open projector view" to put the live board on the classroom screen.', 'info');
+                }
+            }
+
             try {
                 const response = await fetch(`${API_BASE}/game/${gameSession.room_code}/start/`, {
                     method: 'POST',
@@ -1231,9 +1268,10 @@
         // End game
         document.getElementById('endGameBtn').addEventListener('click', async function() {
             if (!gameSession) return;
-            
+
             const endOk = await DialogUtils.confirm('End Game Session?', 'This will:\n• Stop the current round immediately\n• Skip all remaining rounds\n• Show final results and leaderboard\n• End the game for all players\n\nThis action cannot be undone.', { danger: true });
             if (!endOk) return;
+            clearAutoAdvanceTimers();
             
             try {
                 const response = await fetch(`${API_BASE}/game/${gameSession.room_code}/end/`, {
@@ -1263,8 +1301,8 @@
                 localStorage.removeItem('active_game_room_code');
                 
                 // Show end-of-game overlay with leaderboard (reusing existing logic)
-                if (latestLeaderboard && latestLeaderboard.length > 0) {
-                    showGameOverOverlay(latestLeaderboard);
+                if (currentLeaderboard && currentLeaderboard.length > 0) {
+                    showGameOverOverlay(currentLeaderboard);
                 }
             } catch (error) {
                 ToastUtils.error('Error ending game: ' + error.message);
@@ -1274,6 +1312,10 @@
         // Next Round button
         document.getElementById('nextRoundBtn').addEventListener('click', async function() {
             if (!gameSession) return;
+
+            // Always cancel any pending auto-advance countdown IMMEDIATELY before modals
+            // so a background timer can never fire behind the dialog and skip rounds.
+            clearAutoAdvanceTimers();
             
             //防御: Prevent double-clicks by checking if button is already disabled
             const nextBtn = this;
@@ -1289,7 +1331,13 @@
                 
                 if (disconnectRate >= 0.25 && disconnectedPlayers.length >= 4) {
                     const disconnectPercent = Math.round(disconnectRate * 100);
-                    const warningMsg = `⚠️ ${disconnectedPlayers.length} of ${currentPlayers.length} players (${disconnectPercent}%) are currently disconnected.\n\nDisconnected players:\n${disconnectedPlayers.map(p => '• ' + p.name).join('\n')}\n\nThey may have locked their screens or lost Wi-Fi. As soon as they wake their phone, they will automatically rejoin.\n\nDo you want to continue anyway?`;
+                    const shownNames = disconnectedPlayers
+                        .slice(0, 10)
+                        .map(p => '• ' + (p.display_name || p.player_name || p.guest_name || p.name || 'Player'));
+                    if (disconnectedPlayers.length > 10) {
+                        shownNames.push(`• ...and ${disconnectedPlayers.length - 10} more`);
+                    }
+                    const warningMsg = `⚠️ ${disconnectedPlayers.length} of ${currentPlayers.length} players (${disconnectPercent}%) are currently disconnected.\n\nDisconnected players:\n${shownNames.join('\n')}\n\nThey may have locked their screens or lost Wi-Fi. As soon as they wake their phone, they will automatically rejoin.\n\nDo you want to continue anyway?`;
                     
                     const warnOk = await DialogUtils.confirm('Disconnected Players', warningMsg);
                     if (!warnOk) {
@@ -1414,7 +1462,27 @@
         }
         
         // Handle game ended event from WebSocket
-        let autoAdvanceTimeout = null; // Track timeout for cancellation
+        let autoAdvanceTimeout = null;          // Tracks outer delay timer
+        let autoAdvanceStartTimeout = null;     // Tracks inner 2s auto-start timer
+        let autoAdvanceCountdownInterval = null; // Tracks 1s label countdown
+        let projectorWindowRef = null;          // Tracks opened projector window/tab
+
+        function clearAutoAdvanceTimers() {
+            if (autoAdvanceTimeout) {
+                clearTimeout(autoAdvanceTimeout);
+                autoAdvanceTimeout = null;
+            }
+            if (autoAdvanceStartTimeout) {
+                clearTimeout(autoAdvanceStartTimeout);
+                autoAdvanceStartTimeout = null;
+            }
+            if (autoAdvanceCountdownInterval) {
+                clearInterval(autoAdvanceCountdownInterval);
+                autoAdvanceCountdownInterval = null;
+            }
+            const holdBtn = document.getElementById('holdHereBtn');
+            if (holdBtn) holdBtn.style.display = 'none';
+        }
 
         /**
          * The Hold control, created next to Next Round the first time it is
@@ -1463,7 +1531,8 @@
             const totalRounds = message.total_rounds || (gameSession ? gameSession.total_rounds : 1);
             const currentRound = message.current_round || (gameSession ? gameSession.current_round : 1);
             const isMultiRound = totalRounds > 1;
-            const hasMoreRounds = isMultiRound && currentRound < totalRounds;
+            const isManualEnd = message.reason === 'manual_end' || message.reason === 'host_ended' || message.status === 'completed';
+            const hasMoreRounds = !isManualEnd && isMultiRound && currentRound < totalRounds;
             
             // VALIDATION: Log detailed state for debugging false "Game Over"
             console.log('🔍 Round completion check:', {
@@ -1488,6 +1557,11 @@
             }
             
             if (hasMoreRounds) {
+                // Keep gameSession.status in sync with server so auto-advance & manual guards agree
+                if (gameSession) {
+                    gameSession.status = 'paused';
+                    gameSession.current_round = currentRound;
+                }
                 // Show Next Round button
                 document.getElementById('startGameBtn').style.display = 'none';
                 const nextBtn = document.getElementById('nextRoundBtn');
@@ -1497,15 +1571,13 @@
                 showToast(`Round ${currentRound} complete`, 'info');
                 
                 // Check if auto-advance is enabled
+                clearAutoAdvanceTimers();
                 const autoAdvance = document.getElementById('autoAdvance').checked;
                 if (autoAdvance) {
                     const delay = parseInt(document.getElementById('autoAdvanceDelay').value) * 1000;
+                    const expectedRound = currentRound;
                     console.log(`Auto-advance enabled: will fully auto-start next round in ${delay}ms`);
                     
-                    // Update button text to show countdown. It used to read
-                    // "click to start now", but clicking CANCELS auto-advance and
-                    // only prepares the next round, which then needs a separate
-                    // Start. Say what the button does.
                     let secondsRemaining = delay / 1000;
                     const nextLabel = () => `⏭️ Prepare Round ${currentRound + 1} now (auto-starts in ${secondsRemaining}s)`;
                     nextBtn.textContent = nextLabel();
@@ -1513,7 +1585,7 @@
                     const holdBtn = ensureHoldButton();
                     holdBtn.style.display = 'inline-block';
                     
-                    const countdownInterval = setInterval(() => {
+                    autoAdvanceCountdownInterval = setInterval(() => {
                         secondsRemaining--;
                         if (secondsRemaining > 0) {
                             nextBtn.textContent = nextLabel();
@@ -1522,21 +1594,19 @@
                     
                     // Hold: stop the clock and stay on the results for discussion.
                     holdBtn.onclick = function () {
-                        if (autoAdvanceTimeout) {
-                            clearTimeout(autoAdvanceTimeout);
-                            autoAdvanceTimeout = null;
-                        }
-                        clearInterval(countdownInterval);
-                        holdBtn.style.display = 'none';
+                        clearAutoAdvanceTimers();
                         nextBtn.textContent = `⏭️ Next Round`;
                         setStatusIndicator('paused', `Holding on Round ${currentRound} results`);
                         showToast('Holding here. Advance when you are ready.', 'info');
                     };
                     
-                    // Set timeout to auto-advance AND auto-start
+                    // Set timeout to auto-advance AND auto-start (guarded by expectedRound)
                     autoAdvanceTimeout = setTimeout(async () => {
-                        clearInterval(countdownInterval);
-                        holdBtn.style.display = 'none';
+                        clearAutoAdvanceTimers();
+                        if (!gameSession || gameSession.current_round !== expectedRound || gameSession.status !== 'paused') {
+                            console.log('Skipping stale auto-advance timer (round already changed)');
+                            return;
+                        }
                         console.log('Auto-advancing and starting next round...');
                         
                         // First, advance to next round
@@ -1552,17 +1622,23 @@
                             }
                             
                             gameSession = await response.json();
-                            console.log('Auto-advanced to round', gameSession.current_round);
+                            const advancedToRound = gameSession.current_round;
+                            console.log('Auto-advanced to round', advancedToRound);
                             
                             // Hide next round button
                             nextBtn.style.display = 'none';
                             
                             // Show brief "Auto-starting..." message
-                            showToast(`Auto-starting Round ${gameSession.current_round}...`, 'info');
+                            showToast(`Auto-starting Round ${advancedToRound}...`, 'info');
                             
-                            // Wait 2 seconds, then auto-start the round
-                            setTimeout(async () => {
-                                console.log('Auto-starting round', gameSession.current_round);
+                            // Wait 2 seconds, then auto-start the round (cancellable via clearAutoAdvanceTimers)
+                            autoAdvanceStartTimeout = setTimeout(async () => {
+                                autoAdvanceStartTimeout = null;
+                                if (!gameSession || gameSession.current_round !== advancedToRound || gameSession.status === 'in_progress' || gameSession.status === 'completed') {
+                                    console.log('Skipping stale auto-start timer');
+                                    return;
+                                }
+                                console.log('Auto-starting round', advancedToRound);
                                 const startBtn = document.getElementById('startGameBtn');
                                 
                                 // Trigger start game
@@ -1589,28 +1665,19 @@
                             nextBtn.style.display = 'inline-block';
                         }
                     }, delay);
-                    
-                    // If user clicks button manually, cancel auto-advance and just do manual advance
-                    const manualClickHandler = async function(e) {
-                        if (autoAdvanceTimeout) {
-                            clearTimeout(autoAdvanceTimeout);
-                            clearInterval(countdownInterval);
-                            autoAdvanceTimeout = null;
-                            console.log('Auto-advance cancelled by manual click - doing manual advance');
-                        }
-                        holdBtn.style.display = 'none';
-                        // The default event listener will handle the manual advance
-                    };
-                    
-                    // Store original click and add manual handler
-                    nextBtn.addEventListener('click', manualClickHandler, { once: true });
                 }
             } else {
-                // Final round complete - show end-of-game UI
+                // Final round complete or manual end - show end-of-game UI
+                clearAutoAdvanceTimers();
+                if (gameSession) {
+                    gameSession.status = 'completed';
+                }
                 setStatusIndicator('completed', 'Game Over!');
                 showToast('Game over! 🎉', 'success');
                 document.getElementById('startGameBtn').disabled = true;
                 document.getElementById('nextRoundBtn').style.display = 'none';
+                const endGameBtnEl = document.getElementById('endGameBtn');
+                if (endGameBtnEl) endGameBtnEl.style.display = 'none';
                 
                 // Show "Start New Game" button
                 const newGameBtn = document.getElementById('newGameBtn');
@@ -1628,7 +1695,7 @@
                         if (websocket && websocket.readyState === WebSocket.OPEN) {
                             websocket.send(JSON.stringify({
                                 action: 'show_final_standings',
-                                data: {}
+                                data: { auth_token: token || localStorage.getItem('auth_token') }
                             }));
                             showToast('Final standings revealed on Projector & player screens! 🏆', 'success');
                             this.disabled = true;
@@ -1639,6 +1706,10 @@
                 
                 // Clear saved game from localStorage
                 localStorage.removeItem('active_game_room_code');
+
+                // Replace any existing overlay so manual end + WS broadcast never stack duplicates
+                const existingOverlay = document.getElementById('gameOverOverlay');
+                if (existingOverlay) existingOverlay.remove();
 
                 // Build Game Over overlay
                 const overlay = document.createElement('div');
@@ -1681,8 +1752,11 @@
                         finalLeaderboard.map((player, idx) => {
                             const isWinner = idx === 0;
                             const playerName = player.player_name || player.display_name || player.name || 'Unknown';
+                            const flair = (player.hero_badge && /^art_assets\/pixel\/[a-z0-9_@-]+\.png$/i.test(player.hero_badge.icon || ''))
+                                ? `<img src="../../${escapeHtml(player.hero_badge.icon)}" alt="${escapeHtml(player.hero_badge.name || 'Hero Badge')}" width="24" height="24" style="image-rendering:pixelated;object-fit:contain;vertical-align:middle;margin-right:6px;">`
+                                : '';
                             return `<li style="margin-bottom:0.5rem;${isWinner ? 'font-weight:800;color:#10b981;' : ''}">
-                                ${isWinner ? '🏆 ' : ''}${playerName} <span style="color:#64748b; font-size:1rem;">(${player.score} pts)</span>
+                                ${isWinner ? '🏆 ' : ''}${flair}${escapeHtml(playerName)} <span style="color:#64748b; font-size:1rem;">(${player.score ?? player.total_score ?? 0} pts)</span>
                             </li>`;
                         }).join('') + '</ol>';
                 } else {
@@ -1803,7 +1877,7 @@
                     if (websocket && websocket.readyState === WebSocket.OPEN) {
                         websocket.send(JSON.stringify({
                             action: 'show_final_standings',
-                            data: {}
+                            data: { auth_token: token || localStorage.getItem('auth_token') }
                         }));
                         showToast('Final standings revealed on Projector & player screens! 🏆', 'success');
                         revealProjectorBtn.disabled = true;
@@ -1842,6 +1916,7 @@
             });
             
             if (gameSession) {
+                gameSession.status = 'waiting';
                 // DEFENSIVE: Validate round increment makes sense
                 if (message.current_round && gameSession.current_round) {
                     const expectedRound = gameSession.current_round + 1;
@@ -1871,6 +1946,10 @@
             const numberDiv = document.getElementById('countdownNumber');
             const roundInfo = document.getElementById('countdownRoundInfo');
             
+            if (gameSession) {
+                gameSession.status = 'in_progress';
+                if (message.current_round) gameSession.current_round = message.current_round;
+            }
              setStatusIndicator('in_progress', `Starting Round ${message.current_round}...`);
             // Show overlay
             overlay.style.display = 'flex';
@@ -1975,12 +2054,15 @@
                 setConnectionStatus('connected');
                 
                 // Identify as host to backend
+                const hostAuthToken = token || localStorage.getItem('auth_token');
                 websocket.send(JSON.stringify({
                     action: 'identify',
                     is_host: true,
+                    auth_token: hostAuthToken,
                     data: {
                         is_host: true,
-                        role: 'host'
+                        role: 'host',
+                        auth_token: hostAuthToken
                     }
                 }));
                 
@@ -2063,11 +2145,25 @@
                     return;
                 }
                 const data = await response.json();
+                const allPlayers = Array.isArray(data.players) ? data.players : [];
+                const totalJoined = Math.max(allPlayers.length, Number(data.player_count) || 0);
+                const liveConnected = allPlayers.filter(p => p.ws_connected || p.is_connected).length;
                 
-                document.getElementById('playerCount').textContent = data.player_count;
-                document.getElementById('playerCountBadge').textContent = data.player_count;
+                document.getElementById('playerCount').textContent = totalJoined;
+                document.getElementById('playerCountBadge').textContent = totalJoined;
+                const detailEl = document.getElementById('playerCountDetail');
+                if (detailEl) {
+                    if (totalJoined === 0) {
+                        detailEl.textContent = '';
+                    } else if (liveConnected < totalJoined) {
+                        const fallbackCount = totalJoined - liveConnected;
+                        detailEl.textContent = `${liveConnected} live · ${fallbackCount} HTTP/reconnecting`;
+                    } else {
+                        detailEl.textContent = `${liveConnected} live`;
+                    }
+                }
                 
-                updatePlayersList(data.players || []);
+                updatePlayersList(allPlayers);
                 
                 // Poll again if game is active:
                 // - In lobby (waiting): fast 3s poll so host sees students popping in
@@ -2124,12 +2220,15 @@
                 if (player.ws_connected) {
                     statusClass = 'connected';
                     statusText = '🟢 Online';
-                } else if (player.is_connected) {
+                } else if (player.waiting_to_enter) {
                     statusClass = 'entering';
                     statusText = '🟡 Entering';
+                } else if (player.is_connected || score > 0) {
+                    statusClass = 'entering';
+                    statusText = '🔵 HTTP Sync';
                 } else {
                     statusClass = 'disconnected';
-                    statusText = '🔴 Offline';
+                    statusText = '🔴 Reconnecting';
                 }
                 
                 // Script loading status (second indicator)
@@ -2152,10 +2251,13 @@
                     loadingStatusText = '';
                 }
                 
+                const flairHtml = (player.hero_badge && /^art_assets\/pixel\/[a-z0-9_@-]+\.png$/i.test(player.hero_badge.icon || ''))
+                    ? `<img src="../../${escapeHtml(player.hero_badge.icon)}" alt="${escapeHtml(player.hero_badge.name || 'Hero Badge')}" title="${escapeHtml(player.hero_badge.name || 'Hero Badge')}" width="24" height="24" style="image-rendering:pixelated;object-fit:contain;vertical-align:middle;margin-right:6px;">`
+                    : '';
                 return `
                 <div class="player-item">
                     <div>
-                        <span class="player-name">${escapeHtml(player.display_name || player.name)}</span>
+                        <span class="player-name">${flairHtml}${escapeHtml(player.display_name || player.name)}</span>
                         <div class="player-meta">
                             <span class="player-score">Score: ${score}</span>
                             <span>Rank: ${rank}${extraInfo ? ' • ' + extraInfo : ''}</span>
@@ -2251,10 +2353,12 @@
             }
         }
 
-        // Initialize
-        loadCourses();
-        loadTemplates();
-        loadActiveGames();
+        // Initialize only when authenticated
+        if (token) {
+            loadCourses();
+            loadTemplates();
+            loadActiveGames();
+        }
 
         // Clear any aggressive browser password manager autofill on the room guest code
         const gpInput = document.getElementById('guestRoomPin') || document.getElementById('guestPassword');
@@ -2358,7 +2462,9 @@
             topPlayers.forEach((player, index) => {
                 const playerRow = document.createElement('div');
                 const medal = index === 0 ? '🥇' : index === 1 ? '🥈' : index === 2 ? '🥉' : `${index + 1}.`;
-                playerRow.textContent = `${medal} ${player.display_name || 'Player'} - ${player.total_score} pts`;
+                const playerName = player.player_name || player.display_name || player.name || 'Player';
+                const playerScore = player.score ?? player.total_score ?? 0;
+                playerRow.textContent = `${medal} ${playerName} - ${playerScore} pts`;
                 playerRow.style.cssText = 'padding: 0.75rem; margin-bottom: 0.5rem; background: #f1f5f9; border-radius: 8px; font-size: 1.1rem; font-weight: 600;';
                 leaderboardDiv.appendChild(playerRow);
             });
@@ -2718,14 +2824,21 @@
             document.getElementById('cleanupModal').style.display = 'none';
         }
 
-        function openProjectorView() {
+        function openProjectorView(opts = {}) {
             if (!currentRoomCode) {
-                ToastUtils.warning('No active game to project');
-                return;
+                if (!opts.silent) {
+                    ToastUtils.warning('No active game to project');
+                }
+                return null;
             }
-            // Open projector view in new tab
+            // Open (or focus existing) projector view in a named tab for this room
             const projectorUrl = `game-projector.html?room=${currentRoomCode}`;
-            window.open(projectorUrl, '_blank');
+            const win = window.open(projectorUrl, `praxisProjector_${currentRoomCode}`);
+            if (win) {
+                projectorWindowRef = win;
+                try { win.focus(); } catch (_) {}
+            }
+            return win;
         }
         
         function openLargeQRCode(url) {
@@ -2826,7 +2939,6 @@
     <script src="../../shared/js/dialog_utils.js"></script>
     <script src="../../shared/js/error_utils.js"></script>
     <script src="../../shared/js/clipboard_utils.js"></script>
-    <script src="../../shared/js/toast_utils.js"></script>
     <script>
     // Where-you-are stepper: reads the state the game script already writes (the setup panel's display and
     // the status chip's class), so it never has to know about the game logic itself.
@@ -2860,7 +2972,6 @@
     <!-- No Clarity: session replay would capture identifiable student records. -->
     <script src="../../shared/js/badge-notifications.js"></script>
     <script src="../../shared/js/onboarding-tutorial.js"></script>
-    <script src="../../shared/js/onboarding-tutorials/t24-moderating-activities.js"></script>
     <script src="../../shared/js/onboarding-tutorials/t25-moderating-hosting.js"></script>
     <script src="../../shared/js/onboarding-autostart.js"></script>
 </body>

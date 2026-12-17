@@ -172,7 +172,16 @@
         .flash[hidden] { display: none; }
         .host-footer { text-align: center; padding: 2rem 1rem 0; color: var(--app-muted, #5f6b7a); font-size: 0.85rem; }
         .host-footer img { width: 18px; height: 18px; vertical-align: middle; margin-right: 0.3rem; }
+
+        /* ---- Split the Room set-up (its live screens come from css/split-room.css under .sr-console) ---- */
+        #l-brief[hidden], #l-brief-clock[hidden], #l-split[hidden] { display: none; }
+        .pool-pick { border: 0; padding: 0; margin: 0 0 1.1rem; }
+        .pool-pick legend { font-weight: 600; color: #1e293b; margin-bottom: 0.4rem; padding: 0; }
+        .pool-pick label { display: flex; align-items: center; gap: 0.5rem; padding: 0.3rem 0; font-size: 0.95rem; }
+        .pool-pick input { width: 1.1rem; height: 1.1rem; margin: 0; }
     </style>
+    <link rel="stylesheet" href="css/split-room.css">
+    <link rel="stylesheet" href="../../shared/css/onboarding-tutorial.css">
 </head>
 <body>
     <a href="#main-content" class="skip-link">Skip to main content</a>
@@ -207,15 +216,16 @@
     <script src="../../shared/js/admin-nav.js"></script>
     <script src="js/team-play-client.js"></script>
     <script src="js/team-play-views.js"></script>
+    <script src="js/split-room-views.js"></script>
     <script>
 (function () {
   'use strict';
-  var V = window.TeamPlayViews, TP = window.TeamPlay, API = window.API_BASE, WS = window.WS_BASE;
+  var V = window.TeamPlayViews, SR = window.SplitRoomViews, TP = window.TeamPlay, API = window.API_BASE, WS = window.WS_BASE;
   var params = new URLSearchParams(location.search);
   var room = (params.get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
   var app = document.getElementById('app'), statusEl = document.getElementById('status'), connEl = document.getElementById('connectionStatus');
   var token = null; try { token = localStorage.getItem('auth_token'); } catch (e) {}
-  var client = null, host = null, cases = [], busy = false, liveBuilt = false;
+  var client = null, host = null, cases = [], games = [], busy = false, liveBuilt = false, lastTick = null;
   var JOIN_URL = window.TEAM_PLAY_JOIN_URL;   // from shared/js/api-config.js, the one place that knows local from production
   var joinShort = String(JOIN_URL || '').replace(/^https?:\/\/(www\.)?/, '');
   var LAST_KEY = 'teamplay:host:last';
@@ -271,10 +281,43 @@
       ((c.decisions || []).length ? '<p class="small muted">Four linked calls each round: ' + c.decisions.map(V.esc).join(', ') + '.</p>' : '') +
       (c.trap ? '<p class="small muted"><b>Host note, never shown to students:</b> ' + V.esc(c.trap) + '</p>' : '') + '</div>';
   }
+  /** Split the Room's bank from the cases/ catalog (counts only), or null when the backend does not offer it. */
+  function splitBank() {
+    var g = games.filter(function (x) { return x.key === SR.GAME; })[0];
+    return g && g.banks && g.banks.length ? g.banks[0] : null;
+  }
+  function splitFieldsHtml(bank) {
+    if (!bank) return '';
+    var d = bank.defaults || {}, lim = bank.limits || {};
+    var range = function (k, lo, hi) { var r = lim[k] || [lo, hi]; return 'min="' + V.esc(r[0]) + '" max="' + V.esc(r[1]) + '"'; };
+    var chosen = d.pools || [];
+    var pools = (bank.pools || []).map(function (p) {
+      var on = !p.retired && (!chosen.length || chosen.indexOf(p.key) >= 0);
+      return '<label><input type="checkbox" id="c-pool-' + V.esc(p.key) + '" value="' + V.esc(p.key) + '"' + (on ? ' checked' : '') + (p.retired ? ' disabled' : '') + '>' +
+        V.esc(p.label) + ' <span class="small muted">' + V.esc(p.count) + ' questions' + (p.retired ? ' · retired' : '') + '</span></label>';
+    }).join('');
+    return '<div class="two"><div class="form-group"><label for="c-predict">Predict clock (seconds)</label><input id="c-predict" type="number" ' + range('predict_s', 5, 120) + ' value="' + V.esc(d.predict_s || 20) + '"></div>' +
+        '<div class="form-group"><label for="c-answer">Answer clock (seconds)</label><input id="c-answer" type="number" ' + range('answer_s', 5, 120) + ' value="' + V.esc(d.answer_s || 20) + '"></div></div>' +
+      '<div class="form-group"><label for="c-depth">Rounds at most</label><input id="c-depth" type="number" ' + range('max_depth', 1, 6) + ' value="' + V.esc(d.max_depth || 6) + '">' +
+        '<p class="form-hint">Each round can double the groups: 6 rounds allow up to 64. The game ends sooner when every group is finished.</p></div>' +
+      '<fieldset class="pool-pick"><legend>Question pools</legend>' + pools + '</fieldset>' +
+      '<div id="splitPreview">' + SR.setupPreview(bank, splitSettings()) + '</div>';
+  }
+  /** What the Split the Room fields say right now, in the start body's shape. */
+  function splitSettings() {
+    var num = function (id, dflt) { var el = document.getElementById(id); var v = el ? parseInt(el.value, 10) : NaN; return isNaN(v) ? dflt : v; };
+    var pools = Array.prototype.map.call(document.querySelectorAll('.pool-pick input:checked'), function (x) { return x.value; });
+    var bank = splitBank() || {}, d = bank.defaults || {}, form = document.querySelector('.pool-pick');
+    return { pools: form ? pools : (d.pools || []), max_depth: num('c-depth', d.max_depth || 6),
+      predict_s: num('c-predict', d.predict_s || 20), answer_s: num('c-answer', d.answer_s || 20) };
+  }
+
   function renderCreate() {
     app.innerHTML = '<div class="panel"><h2>Set up a session</h2><p class="muted">Loading cases…</p></div>';
     api('GET', 'cases/').then(function (r) {
       cases = (r.ok && r.data.cases) || [];
+      games = (r.ok && r.data.games) || [];
+      var bank = splitBank();
       if (!r.ok) { app.innerHTML = '<div class="panel"><h2>Set up a session</h2><p class="err">' + V.esc(r.data.error || 'Only instructors can create sessions.') + '</p></div>'; return; }
       var first = cases[0] || {};
       var last = lastRoom();
@@ -287,13 +330,18 @@
           '</div><p class="category__compare small muted">Not sure which? <a href="../games/live-games.html">Compare the two</a>.</p></fieldset>' +
           '<h3 class="step-title">2. Build the Team Edition session</h3>' +
           '<form id="create">' +
+            '<div class="form-group"><label for="c-game">Game</label><select id="c-game"><option value="brief_relay">Brief Relay · two agencies, four desks, one client</option>' +
+              (bank ? '<option value="' + SR.GAME + '">Split the Room · the class builds a decision tree out of itself</option>' : '') + '</select></div>' +
+            '<div id="l-brief">' +
             '<div class="form-group"><label for="c-case">Case</label><select id="c-case">' + cases.map(function (c) { return '<option value="' + V.esc(c.case_id) + '">' + V.esc(c.client) + ' · ' + V.esc(c.title) + ' (rung ' + V.esc(c.rung) + ')</option>'; }).join('') + '</select></div>' +
             '<div id="casePreview">' + casePreviewHtml(first) + '</div>' +
+            '</div>' +
             '<div class="form-group"><label for="c-access">Who can join</label><select id="c-access"><option value="open_access">Anyone with the room code</option><option value="password">Guests with the code and a password</option><option value="enrollment_required">Signed-in students of a course</option></select></div>' +
             '<div class="form-group" id="l-pass" hidden><label for="c-pass">Room password</label><input id="c-pass" maxlength="50" autocomplete="off"></div>' +
             '<div class="form-group" id="l-course" hidden><label for="c-course">Course id</label><input id="c-course" type="number" min="1"></div>' +
-            '<div class="two"><div class="form-group"><label for="c-rounds">Rounds</label><input id="c-rounds" type="number" min="1" max="10" value="' + V.esc(first.rounds || 5) + '"></div>' +
+            '<div class="two" id="l-brief-clock"><div class="form-group"><label for="c-rounds">Rounds</label><input id="c-rounds" type="number" min="1" max="10" value="' + V.esc(first.rounds || 5) + '"></div>' +
             '<div class="form-group"><label for="c-clock">Clock per round (seconds)</label><input id="c-clock" type="number" min="30" max="600" value="' + V.esc(first.clock_s || 90) + '"></div></div>' +
+            '<div id="l-split" class="sr-console" hidden>' + splitFieldsHtml(bank) + '</div>' +
             '<div class="create-row"><button class="btn btn-primary" type="submit">Create session</button><p class="form-hint">Students can join as soon as the room exists. Deal desks and start once they are in.</p></div>' +
             '<p class="err" id="c-err" hidden role="alert"></p>' +
           '</form></div>' +
@@ -302,7 +350,17 @@
             '<h2 class="side-h2">How it runs</h2><ol><li>Create the session and open the projector on the big screen.</li><li>Students join at <b>' + V.esc(joinShort) + '</b> with the room code or the QR.</li><li>Deal desks and start. Run each round from here: start the clock, add time, end early, reveal step by step, advance.</li></ol>' +
             '<h2 class="side-h2">Manage</h2><div class="side-links"><a href="../games/live-games.html">🏟️ Live Games</a><a href="../games/game-host.html">🕹️ Praxis Play host</a></div>' +
           '</aside></div></section>';
-      var access = document.getElementById('c-access'), sel = document.getElementById('c-case');
+      var access = document.getElementById('c-access'), sel = document.getElementById('c-case'), gameSel = document.getElementById('c-game');
+      gameSel.addEventListener('change', function () {
+        var split = gameSel.value === SR.GAME;
+        document.getElementById('l-brief').hidden = split;
+        document.getElementById('l-brief-clock').hidden = split;
+        document.getElementById('l-split').hidden = !split;
+      });
+      document.getElementById('l-split').addEventListener('change', function () {
+        var box = document.getElementById('splitPreview');
+        if (box) box.innerHTML = SR.setupPreview(splitBank(), splitSettings());
+      });
       access.addEventListener('change', function () { document.getElementById('l-pass').hidden = access.value !== 'password'; document.getElementById('l-course').hidden = access.value !== 'enrollment_required'; });
       sel.addEventListener('change', function () {
         var c = caseById(sel.value);
@@ -311,12 +369,23 @@
       });
       document.getElementById('create').addEventListener('submit', function (e) {
         e.preventDefault();
-        var body = { access_mode: access.value, clock_s: parseInt(document.getElementById('c-clock').value, 10) || 90 };
+        var split = gameSel.value === SR.GAME, sr = split ? splitSettings() : null;
+        if (split && !sr.pools.length) { var perr = document.getElementById('c-err'); perr.hidden = false; perr.textContent = 'Pick at least one question pool.'; return; }
+        var body = split ? { access_mode: access.value, game_type: SR.GAME, predict_s: sr.predict_s, answer_s: sr.answer_s }
+          : { access_mode: access.value, clock_s: parseInt(document.getElementById('c-clock').value, 10) || 90 };
         if (access.value === 'password') body.guest_password = document.getElementById('c-pass').value;
         if (access.value === 'enrollment_required') body.course_id = parseInt(document.getElementById('c-course').value, 10) || null;
         api('POST', 'sessions/', body).then(function (r) {
           if (!r.ok) { var err = document.getElementById('c-err'); err.hidden = false; err.textContent = typeof r.data === 'object' ? Object.keys(r.data).map(function (k) { return k + ': ' + r.data[k]; }).join(' ') : 'Could not create'; return; }
-          try { sessionStorage.setItem('teamplay:' + r.data.room_code + ':case', sel.value); sessionStorage.setItem('teamplay:' + r.data.room_code + ':rounds', document.getElementById('c-rounds').value); } catch (x) {}
+          try {
+            if (split) {
+              // Pools and depth are start-time settings the server does not hold yet; keep them like the case and rounds.
+              sessionStorage.setItem('teamplay:' + r.data.room_code + ':pools', JSON.stringify(sr.pools));
+              sessionStorage.setItem('teamplay:' + r.data.room_code + ':depth', String(sr.max_depth));
+              sessionStorage.setItem('teamplay:' + r.data.room_code + ':predict', String(sr.predict_s));
+              sessionStorage.setItem('teamplay:' + r.data.room_code + ':answer', String(sr.answer_s));
+            } else { sessionStorage.setItem('teamplay:' + r.data.room_code + ':case', sel.value); sessionStorage.setItem('teamplay:' + r.data.room_code + ':rounds', document.getElementById('c-rounds').value); }
+          } catch (x) {}
           rememberRoom(r.data.room_code);
           location.href = 'host.html?room=' + r.data.room_code;
         }).catch(function () { var err = document.getElementById('c-err'); err.hidden = false; err.textContent = 'No connection to the server.'; });
@@ -352,7 +421,7 @@
   }
   function onEvent(ev) {
     if (ev.type === 'view') render(ev.data);
-    else if (ev.type === 'timer') updateClock();
+    else if (ev.type === 'timer') { lastTick = ev; updateClock(); phaseProgress(); }
     else if (ev.type === 'desk_progress' || ev.type === 'roster' || ev.type === 'presence') scheduleRefresh();
     else if (ev.type === 'room_gone') { app.innerHTML = '<div class="panel"><h2>This room has closed.</h2><p><a href="host.html">Set up a new session</a></p></div>'; liveBuilt = false; }
   }
@@ -441,6 +510,9 @@
     host = h;
     ensureLive();
     rememberRoom(h.room_code || room);
+    var split = isSplit(h);
+    app.classList.toggle('sr-console', split);
+    if (split) { renderSplit(h); return; }
     var tk = {}; (h.teams || []).forEach(function (t) { tk[t.key] = t; });
     var m = h.match, state = m ? m.state : 'waiting';
     var ended = h.status === 'completed';
@@ -519,19 +591,97 @@
     document.getElementById('boards').innerHTML = boards;
     document.getElementById('playersPanel').innerHTML = rosterHtml(h, tk);
 
+    bindActions(function () { var body = { case_id: caseChoice || 'kf-r2-001' }; if (rounds) body.rounds_total = parseInt(rounds, 10); return body; });
+    if (state === 'round') updateClock();
+    if (state === 'waiting' && !cases.length) api('GET', 'cases/').then(function (r) { if (r.ok) { cases = r.data.cases || []; if (host && host.match === null) render(host); } });
+  }
+  function standings(h) { return '<div class="standings">' + V.standingsHtml(h.teams || []) + '</div>'; }
+
+  /** Every [data-act] button posts its action with its data-body; `start` takes the game's own body. */
+  function bindActions(startBody) {
     app.querySelectorAll('[data-act]').forEach(function (b) {
       b.addEventListener('click', function () {
         var action = b.getAttribute('data-act'), body = b.getAttribute('data-body') ? JSON.parse(b.getAttribute('data-body')) : {};
         var confirmText = b.getAttribute('data-confirm');
         if (confirmText && !window.confirm(confirmText)) return;
-        if (action === 'start') { body = { case_id: caseChoice || 'kf-r2-001' }; if (rounds) body.rounds_total = parseInt(rounds, 10); }
+        if (action === 'start') body = startBody();
         act(action, body);
       });
     });
-    if (state === 'round') updateClock();
-    if (state === 'waiting' && !cases.length) api('GET', 'cases/').then(function (r) { if (r.ok) { cases = r.data.cases || []; if (host && host.match === null) render(host); } });
   }
-  function standings(h) { return '<div class="standings">' + V.standingsHtml(h.teams || []) + '</div>'; }
+
+  // ------------------------------------------------------------------ Split the Room (live)
+  // Controls, boards, roster and the status cards come from js/split-room-views.js; the console is the one surface
+  // with names. The Red/Blue cards count groups still splitting and finished leaves instead.
+  function isSplit(h) { return !!h && (h.game_type || (h.settings && h.settings.game_type)) === SR.GAME; }
+  function stored(key) { try { return sessionStorage.getItem('teamplay:' + room + ':' + key); } catch (e) { return null; } }
+  function splitStartBody(h) {
+    var settings = h.settings || {}, body = { game_type: SR.GAME }, pools = null;
+    try { pools = JSON.parse(stored('pools') || 'null'); } catch (e) {}
+    if (pools && pools.length) body.pools = pools;
+    var depth = parseInt(stored('depth'), 10); if (depth) body.max_depth = depth;
+    body.predict_s = parseInt(stored('predict'), 10) || settings.predict_s || 20;
+    body.answer_s = parseInt(stored('answer'), 10) || settings.answer_s || 20;
+    return body;
+  }
+  function renderSplit(h) {
+    var m = h.match, state = m ? m.state : 'waiting', ended = h.status === 'completed';
+    setStage(ended || state === 'final' ? 'wrap' : 'live');
+    var chip = document.getElementById('stateChip');
+    chip.className = 'status-chip status-' + (ended ? 'completed' : state);
+    chip.textContent = ended ? 'ended' : (state === 'round' ? (m.phase || 'predict') : state);
+    var n = h.player_count || 0;
+    setText('playersVal', String(n)); setText('playersSub', n + ' joined');
+    var cards = SR.consoleCards(h);
+    ['red', 'blue'].forEach(function (k) { var card = document.getElementById(k + 'Val').parentNode; card.classList.remove('status-card--' + k); });
+    setText('redName', 'Groups'); setText('redVal', m ? String(cards.groups) : '–'); setText('redSub', 'still splitting');
+    setText('blueName', 'Leaves'); setText('blueVal', m ? String(cards.leaves) : '–'); setText('blueSub', 'finished');
+    setText('roundVal', m ? cards.round : '–');
+    if (state !== 'round') setText('clock', '--:--');
+    document.getElementById('endSlot').innerHTML = ended ? '<span class="pill">session ended</span>' : '<button class="btn btn-danger btn-sm" data-act="end" data-confirm="End the session for everyone?">End session</button>';
+    document.getElementById('controls').innerHTML = SR.consoleControls(h) + (ended ? '<a class="btn btn-primary" href="host.html">Set up a new session</a>' : '');
+    document.getElementById('boards').innerHTML = SR.consoleBoards(h);
+    document.getElementById('playersPanel').innerHTML = SR.consoleRoster(h);
+    bindActions(function () { return splitStartBody(h); });
+    var exp = document.getElementById('exportCsv');
+    if (exp) exp.addEventListener('click', exportCsv);
+    if (state === 'round') { updateClock(); phaseProgress(); }
+  }
+
+  /** The room's count rides on the 1 Hz timer tick: painted in place. When it moves, the boards' per-group counts
+   *  are behind, so the coalesced host refresh runs, at most once every few seconds. */
+  var PROGRESS_REFRESH_MS = 3000, progressSeen = '', progressRefreshAt = 0;
+  function phaseProgress() {
+    if (!host || !host.match || !isSplit(host) || host.match.state !== 'round') return;
+    var t = lastTick;
+    if (!t || !t.progress || t.round_instance_id !== host.match.round_instance_id) return;
+    setText('phaseProgress', SR.progressText(t.progress));
+    var bar = document.querySelector('.sr-pbar i');
+    if (bar && t.progress.total) bar.style.width = Math.round(100 * t.progress.submitted / t.progress.total) + '%';
+    var seen = t.round_instance_id + ':' + t.progress.submitted;
+    if (seen !== progressSeen && Date.now() - progressRefreshAt >= PROGRESS_REFRESH_MS) { progressSeen = seen; progressRefreshAt = Date.now(); scheduleRefresh(); }
+  }
+
+  /** The class CSV (names, paths, points): fetched with the instructor's token and saved as a file. */
+  function exportCsv() {
+    var btn = document.getElementById('exportCsv');
+    if (btn) btn.disabled = true;
+    fetch(API + '/team-play/sessions/' + encodeURIComponent(room) + '/export/', { headers: { 'Authorization': 'Token ' + token } })
+      .then(function (r) {
+        if (!r.ok) return r.json().catch(function () { return {}; }).then(function (d) { throw new Error(d.error || 'The export did not work'); });
+        var cd = r.headers.get('Content-Disposition') || '', name = cd.match(/filename="?([^";]+)"?/);
+        return r.blob().then(function (blob) { return { blob: blob, name: name ? name[1] : SR.GAME + '_' + room + '.csv' }; });
+      })
+      .then(function (f) {
+        var url = URL.createObjectURL(f.blob), a = document.createElement('a');
+        a.href = url; a.download = f.name; a.hidden = true;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+        flash('Class CSV saved');
+      })
+      .catch(function (e) { flash(e && e.message ? e.message : 'The export did not work'); })
+      .then(function () { var b = document.getElementById('exportCsv'); if (b) b.disabled = false; });
+  }
 
   var clockTimer = setInterval(updateClock, 500);
   function updateClock() {
@@ -541,5 +691,8 @@
   }
 })();
     </script>
+    <script src="../../shared/js/onboarding-tutorial.js"></script>
+    <script src="../../shared/js/onboarding-tutorials/t45-team-play-edition.js"></script>
+    <script src="../../shared/js/onboarding-autostart.js"></script>
 </body>
 </html>

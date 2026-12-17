@@ -1375,7 +1375,7 @@
     // ─────────────────────────────────────────────────────────────────────────
     document.addEventListener('touchstart', function (e) {
         const target = e.target && e.target.closest
-            ? e.target.closest('.answer-btn, .crowd-wisdom-btn, .push-button, .bb-btn, .bac-option, .mr-option-card, .buzzer-btn, #confirmBtn, #redrawBtn, #bbLockBtn, #bacLockBtn, #bacBuyBtn, #mrSubmitBtn, .submit-guess-btn, .submit-word-btn, .ios-cg-step-btn, .ios-wg-key, .ios-solo-replay-btn, .pick, .btn, .info, .tp-solo-pill')
+            ? e.target.closest('.answer-btn, .crowd-wisdom-btn, .push-button, .bb-btn, .bac-option, .mr-option-card, .buzzer-btn, #confirmBtn, #redrawBtn, #bbLockBtn, #bacLockBtn, #bacBuyBtn, #mrSubmitBtn, .submit-guess-btn, .submit-word-btn, .ios-cg-step-btn, .ios-wg-key, .ios-solo-replay-btn, .pick, .yn, .btn, .info, .tp-solo-pill')
             : null;
         if (target && !target.disabled && !target.classList.contains('disabled')) {
             postToNative({ type: 'haptic', pattern: [16] });
@@ -2818,7 +2818,7 @@
                     const alloc = (typeof budgetBlitzState !== 'undefined' && budgetBlitzState.allocation) || {};
                     return this.send(JSON.stringify({ action: 'budget_blitz_submit', data: { allocation_by_channel_id: alloc } }));
                 } else if (gType === 'buy_a_clue' || String(window.DEV_STATE || '').indexOf('buy_a_clue') === 0) {
-                    const optId = (typeof buyAClueState !== 'undefined' && buyAClueState.selectedOptionId) || 'A';
+                    const optId = (typeof buyAClueState !== 'undefined' && (buyAClueState.selected || buyAClueState.selectedOptionId)) || 'A';
                     return this.send(JSON.stringify({ action: 'buy_a_clue_submit', data: { option_id: optId } }));
                 } else if (gType === 'minority_rule' || action === 'minority_rule_timeout' || String(window.DEV_STATE || '').indexOf('minority_rule') === 0) {
                     const optIdx = (typeof minorityRuleState !== 'undefined' && minorityRuleState.selectedOptionIndex != null) ? minorityRuleState.selectedOptionIndex : 0;

@@ -109,7 +109,20 @@
     this.closedByUs = false;
     this.clockOffsetMs = 0;
     this.lastState = null;
+    this.instanceId = null;        // the round instance the last view or event described
+    this.foreignRefreshed = {};    // timer ticks for an instance we have not seen: one refresh per id
   }
+
+  /** The match summary inside a view: `me` nests it under `session`, the host view carries it at the top. */
+  function matchOfView(data) {
+    if (!data) return null;
+    if (data.session && data.session.match !== undefined) return data.session.match;
+    return data.match || null;
+  }
+
+  TeamPlayClient.prototype._noteInstance = function (match) {
+    if (match && match.round_instance_id) this.instanceId = match.round_instance_id;
+  };
 
   TeamPlayClient.prototype._setStatus = function (s) {
     if (this.status !== s) { this.status = s; this.onStatus(s, this); }
@@ -136,16 +149,22 @@
       });
     }).then(function (r) {
       if (r.ok && r.data && r.data.session) self.lastState = r.data.session;
+      if (r.ok && method === 'GET') self._noteInstance(matchOfView(r.data));
       return r;
     });
   };
 
-  // ---- HTTP: the path that always works
+  // ---- HTTP: the path that always works (GET responses also record the round instance they describe)
   TeamPlayClient.prototype.fetchMe = function () { return this._api('GET', 'sessions/' + this.room + '/me/'); };
   TeamPlayClient.prototype.fetchPublic = function () { return this._api('GET', 'sessions/' + this.room + '/'); };
   TeamPlayClient.prototype.fetchHost = function () { return this._api('GET', 'sessions/' + this.room + '/host/'); };
   TeamPlayClient.prototype.decide = function (optionKey, roundInstanceId) {
     return this._api('POST', 'sessions/' + this.room + '/decide/', { option_key: optionKey, round_instance_id: roundInstanceId });
+  };
+  /** A Split the Room move: kind 'predict' with {prediction: 'a'|'b'}, or 'answer' with {answers: {a: true}}. */
+  TeamPlayClient.prototype.act = function (kind, payload, roundInstanceId) {
+    var body = Object.assign({}, payload || {}, { kind: kind, round_instance_id: roundInstanceId });
+    return this._api('POST', 'sessions/' + this.room + '/act/', body);
   };
   TeamPlayClient.prototype.hostAction = function (action, body) {
     // start | round/start | round/extend | round/end | advance | end
@@ -211,9 +230,16 @@
       case 'timer':
         this.clockOffsetMs = clockOffsetFromTick(msg.round_ends_at, msg.time_remaining, this.now(), this.clockOffsetMs);
         this.onEvent(msg);
+        // A tick for an instance we never heard open means we missed its round_opened (Split the Room opens the
+        // answer phase as a new instance with no click). Refetch once per such id; the safety poll covers the rest.
+        if (msg.round_instance_id && msg.round_instance_id !== this.instanceId && !this.foreignRefreshed[msg.round_instance_id]) {
+          this.foreignRefreshed[msg.round_instance_id] = true;
+          this.refresh().then(function (r) { if (r.ok) self.onEvent({ type: 'view', data: r.data }); });
+        }
         return;
       case 'state_changed':
       case 'round_opened':
+        this._noteInstance(msg.match);
         this.onEvent(msg);
         this.refresh().then(function (r) { if (r.ok) self.onEvent({ type: 'view', data: r.data }); });
         return;

@@ -82,7 +82,15 @@
       .tp-solo-pill .badge { display: inline-block; margin-left: 3px; padding: 0 4px; border-radius: 4px; background: rgba(255,255,255,.18); font-family: ui-monospace, Consolas, monospace; font-size: .68rem; }
       .btn.solo-submit { background: #2563eb; margin-top: 4px; }
       @media (prefers-reduced-motion: reduce) { .meter i { transition: none; } }
+      /* Split the Room paints the band in the player's group colour with an ink the module derives, and its
+         screens come from css/split-room.css (loaded below, after this block). These keep the page's safe-area
+         padding and draw the pennant in the band's ink rather than white. */
+      #bar.sr-band { padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 10px; }
+      #bar.sr-band .team::before { background: currentColor; }
+      #main-content.sr-main { padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px)); }
+      #main-content .sr-roomprog { display: block; font-weight: 400; font-size: .8rem; color: #5b6675; }
     </style>
+    <link rel="stylesheet" href="css/split-room.css">
 </head>
 <body>
 <a href="#main-content" class="skip-link">Skip to content</a>
@@ -98,35 +106,52 @@
 <script src="../games/js/praxis-ios-bridge.js"></script>
 <script src="js/team-play-client.js"></script>
 <script src="js/team-play-views.js"></script>
+<script src="js/split-room-views.js"></script>
 <script>
 (function () {
   'use strict';
-  var V = window.TeamPlayViews, TP = window.TeamPlay;
+  var V = window.TeamPlayViews, SR = window.SplitRoomViews, TP = window.TeamPlay;
   var API = window.API_BASE, WS = window.WS_BASE;
   var params = new URLSearchParams(location.search);
   var room = (params.get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
-  var main = document.getElementById('main-content'), bar = document.getElementById('bar'), barRight = document.getElementById('bar-right');
+  var app = document.querySelector('.app'), main = document.getElementById('main-content'), bar = document.getElementById('bar'), barRight = document.getElementById('bar-right');
   var statusEl = document.getElementById('status');
   var client = null, me = null, clockTimer = null, lastProgress = null;
   var storage = (function () { try { return window.localStorage; } catch (e) { return { getItem: function () { return null; }, setItem: function () {}, removeItem: function () {} }; } })();
-  var authToken = storage.getItem('token') || null;
+  var authToken = storage.getItem('auth_token') || storage.getItem('token') || null;   // the key the site's login writes
 
   // ------------------------------------------------------------------ chrome
-  function setBar(team, right) {
-    bar.style.background = team ? V.teamColour(team.key) : '#1b2330';
-    bar.innerHTML = '<span>' + (team ? '<span class="team">' + V.esc(team.name.split(' ')[0].toUpperCase()) + '</span> · ' : '') + 'Room ' + V.esc(room || '----') + '</span><span id="bar-right">' + (right || '') + '</span>';
+  /** The band: {fill, ink, label, room, right}. `right` is HTML the caller has already escaped. */
+  function setBar(b) {
+    b = b || {};
+    bar.style.background = b.fill || '#1b2330';
+    bar.style.color = b.ink || '';
+    bar.innerHTML = '<span>' + (b.label ? '<span class="team">' + V.esc(b.label) + '</span> · ' : '') + 'Room ' + V.esc(b.room || room || '----') + '</span><span id="bar-right">' + (b.right || '') + '</span>';
     barRight = document.getElementById('bar-right');
   }
-  function showStatus(text, sticky) {
+  /** Brief Relay's band: the team colour and the first word of the team's name. */
+  function teamBar(team, right) {
+    return { fill: team ? V.teamColour(team.key) : '', label: team ? team.name.split(' ')[0].toUpperCase() : '', right: right };
+  }
+  /** The containers split-room.css scopes its screens by; off for Brief Relay and the join form. */
+  function setChrome(split) {
+    app.classList.toggle('sr-phone', split);
+    main.classList.toggle('sr-main', split);
+    bar.classList.toggle('sr-band', split);
+  }
+  /** `conn` marks a connection message: only those are cleared when the socket comes back, so a message the page
+   *  just announced (a phase opening, a refused tap) is not wiped by the socket connecting a moment later. */
+  function showStatus(text, sticky, conn) {
     if (!text) { statusEl.hidden = true; return; }
     statusEl.textContent = text; statusEl.hidden = false;
+    statusEl.setAttribute('data-conn', conn ? '1' : '');
     if (!sticky) setTimeout(function () { if (statusEl.textContent === text) statusEl.hidden = true; }, 4000);
   }
   function handleStatus(s) {
-    if (s === 'live' || s === 'connecting') { showStatus(''); syncTeamHUD(s === 'live' ? 'connected' : 'connecting'); return; }
-    if (s === 'reconnecting') { showStatus('Reconnecting…', true); syncTeamHUD('reconnecting'); }
-    else if (s === 'polling') { showStatus('Slow link: checking in every few seconds', true); syncTeamHUD('connected'); }
-    else if (s === 'closed') { showStatus('Disconnected', true); syncTeamHUD('reconnecting'); }
+    if (s === 'live' || s === 'connecting') { if (statusEl.getAttribute('data-conn') === '1') showStatus(''); return; }
+    if (s === 'reconnecting') showStatus('Reconnecting…', true, true);
+    else if (s === 'polling') showStatus('Slow link: checking in every few seconds', true, true);
+    else if (s === 'closed') showStatus('Disconnected', true, true);
   }
 
   // ------------------------------------------------------------------ join
@@ -138,7 +163,8 @@
 
   function renderJoin(opts) {
     opts = opts || {};
-    setBar(null, 'mktpraxis.com/play');
+    setChrome(false);
+    setBar(teamBar(null, 'mktpraxis.com/play'));
     var mode = opts.session ? opts.session.access_mode : null;
     var h = '<h2>Join the game</h2>';
     if (opts.session && opts.session.case) h += '<div class="tip">Tonight\'s client: <strong>' + V.esc(opts.session.case.client) + '</strong>. Two agencies pitch for the same account every round.</div>';
@@ -198,9 +224,11 @@
     document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible' && client) client.resume(); });
   }
 
+  // Phones never fetch on an event: `view` already carries the data, the timer tick paints in place, and roster
+  // or presence summaries are not the phone's business (eighty phones refetching on every join is a stampede).
   function handleEvent(ev) {
     if (ev.type === 'view') render(ev.data);
-    else if (ev.type === 'timer') updateClock();
+    else if (ev.type === 'timer') { updateClock(); if (me && gameOf(me) === GAMES.split_the_room) roomProgress(ev); }
     else if (ev.type === 'desk_progress') updateDeskProgress(ev);
     else if (ev.type === 'room_gone') { main.innerHTML = '<div class="card"><h2>This room has closed.</h2></div>'; }
     else if (ev.type === 'error') showStatus(ev.message);
@@ -281,6 +309,28 @@
     return 'Your desk: ' + locked + ' of ' + holders + ' locked';
   }
 
+  // ------------------------------------------------------------------ games
+  // One entry per game, keyed by session.game_type. Brief Relay keeps the renderers above; Split the Room renders
+  // from js/split-room-views.js. A session without a game_type is Brief Relay (sessions made before the registry).
+  var GAMES = {
+    brief_relay: {
+      screen: function (m) { return V.screenFor(m); },
+      bar: function (m) { return teamBar(m.team, m.session.match ? 'Round ' + m.session.match.current_round + ' of ' + m.session.match.rounds_total : ''); },
+      render: function (m, screen) { return (renderers[screen] || renderers.join)(m); },
+      wire: function (screen) { wire(screen); },
+    },
+    split_the_room: {
+      screen: function (m) { return SR.screenFor(m); },
+      bar: function (m) { var b = SR.phoneBar(m); return { fill: b.fill, ink: b.ink, label: b.label, room: b.room, right: V.esc(b.right) }; },
+      render: function (m) { return SR.renderPhone(m, clockOpts(m)); },
+      wire: function (screen) { srWire(screen); },
+    },
+  };
+  function gameOf(m) {
+    var key = m && m.session && m.session.game_type;
+    return key && GAMES.hasOwnProperty(key) ? GAMES[key] : GAMES.brief_relay;
+  }
+
   function isSoloMode() {
     return Boolean(
       window.__PRAXIS_IOS_SOLO ||
@@ -292,16 +342,25 @@
 
   function syncTeamHUD(stateOverride) {
     if (!window.PraxisIOSBridge || typeof window.PraxisIOSBridge.post !== 'function') return;
-    var myTeam = me && me.team;
-    var teams = (me && me.session && me.session.teams) || [];
-    var teamEntry = myTeam ? teams.filter(function (t) { return t.key === myTeam.key; })[0] : null;
-    var teamScore = teamEntry ? (Number(teamEntry.score) || 0) : 0;
-    var rankBadge = myTeam ? String(myTeam.name || myTeam.key).split(' ')[0].toUpperCase() : 'TEAM';
+    var gType = (me && me.session && me.session.game_type) || 'brief_relay';
+    var score = 0;
+    var rankBadge = gType === SR.GAME ? 'SPLIT' : 'TEAM';
+    if (gType === SR.GAME) {
+      var sp = me && me.split;
+      if (sp && sp.my_score != null) score = Number(sp.my_score) || 0;
+      if (sp && sp.group && sp.group.label) rankBadge = String(sp.group.label).slice(0, 12).toUpperCase();
+    } else {
+      var myTeam = me && me.team;
+      var teams = (me && me.session && me.session.teams) || [];
+      var teamEntry = myTeam ? teams.filter(function (t) { return t.key === myTeam.key; })[0] : null;
+      score = teamEntry ? (Number(teamEntry.score) || 0) : 0;
+      rankBadge = myTeam ? String(myTeam.name || myTeam.key).split(' ')[0].toUpperCase() : 'TEAM';
+    }
     window.PraxisIOSBridge.post({
       type: 'hudUpdate',
-      score: teamScore,
+      score: score,
       rank: rankBadge,
-      gameType: 'brief_relay',
+      gameType: gType,
       roomCode: room || 'TEAM',
       connectionState: stateOverride || (isSoloMode() ? 'solo' : 'connected')
     });
@@ -309,10 +368,12 @@
 
   function render(data) {
     me = data;
-    var screen = V.screenFor(me);
-    setBar(me.team, me.session.match ? 'Round ' + me.session.match.current_round + ' of ' + me.session.match.rounds_total : '');
-    main.innerHTML = (renderers[screen] || renderers.join)(me);
-    wire(screen);
+    var game = gameOf(me);
+    var screen = game.screen(me);
+    setChrome(game === GAMES.split_the_room);
+    setBar(game.bar(me));
+    main.innerHTML = game.render(me, screen);
+    game.wire(screen);
     syncTeamHUD();
   }
 
@@ -392,6 +453,131 @@
     var clock = document.getElementById('clock'), meter = document.getElementById('meter');
     if (clock) clock.textContent = V.formatClock(left);
     if (meter && m.round_time_limit) meter.style.width = Math.max(0, Math.min(100, 100 * (left || 0) / m.round_time_limit)) + '%';
+  }
+
+  // ------------------------------------------------------------------ Split the Room
+  // Predict: two .pick buttons (aria-pressed). Answer: two fieldsets of .yn toggles, one act() per tap. Every tap
+  // paints at once and rolls back if the server refuses; a 409 (phase moved on, old instance, clock out) refetches.
+  var srSeq = { predict: 0, a: 0, b: 0 }, announced = {};
+
+  function srRid() {
+    var s = me && me.split, m = me && me.session && me.session.match;
+    return (s && s.round_instance_id) || (m && m.round_instance_id) || null;
+  }
+  function clockOpts(m) {
+    var match = m.session && m.session.match;
+    if (!client || !match || !match.round_ends_at) return {};
+    var left = client.secondsLeft(match.round_ends_at);
+    return { clock: V.formatClock(left), pct: match.round_time_limit ? 100 * (left || 0) / match.round_time_limit : 100 };
+  }
+
+  function srWire(screen) {
+    if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
+    if (screen !== 'predict' && screen !== 'answer') return;
+    announcePhase(screen);
+    if (screen === 'predict') {
+      Array.prototype.forEach.call(main.querySelectorAll('.pick[data-pick]'), function (b) {
+        b.addEventListener('click', function () { if (!b.disabled) predict(b.getAttribute('data-pick')); });
+      });
+    } else {
+      Array.prototype.forEach.call(main.querySelectorAll('.yn[data-q][data-v]'), function (b) {
+        b.addEventListener('click', function () { if (!b.disabled) answer(b.getAttribute('data-q'), b.getAttribute('data-v') === 'yes'); });
+      });
+    }
+    paintRoomProgress();
+    updateClock();
+    clockTimer = setInterval(updateClock, 500);
+  }
+
+  /** Once per phase: the clock is aria-live off, so the opening is said once through the status region. */
+  function announcePhase(screen) {
+    var key = screen + ':' + srRid();
+    if (announced[key]) return;
+    announced[key] = true;
+    showStatus(screen === 'predict' ? 'Predictions are open: lock A or B.' : 'Answers are open: answer both for yourself.');
+  }
+
+  function predict(key) {
+    if (!me || !me.split) return;
+    var prev = me.split.my_prediction, seq = ++srSeq.predict;
+    me.split.my_prediction = key;
+    paintPick();
+    client.act('predict', { prediction: key }, srRid()).then(function (r) {
+      if (seq !== srSeq.predict) return;                     // a newer tap owns the buttons now
+      if (r.ok) { me.split.my_prediction = r.data.my_prediction || key; paintPick(); return; }
+      me.split.my_prediction = prev;
+      paintPick();
+      showStatus(r.data.error || 'That did not go through. Try again.');
+      if (r.status === 409) client.refresh().then(function (rr) { if (rr.ok) render(rr.data); });
+    }).catch(function () { if (seq !== srSeq.predict) return; me.split.my_prediction = prev; paintPick(); showStatus('No connection. Your tap was not saved; try again.'); });
+  }
+
+  function answer(q, value) {
+    if (!me || !me.split || (q !== 'a' && q !== 'b')) return;
+    var answers = me.split.my_answers = me.split.my_answers || {};
+    var prev = answers[q], seq = ++srSeq[q];
+    answers[q] = value;
+    paintAnswers();
+    var body = {}; body[q] = value;
+    client.act('answer', { answers: body }, srRid()).then(function (r) {
+      if (seq !== srSeq[q]) return;
+      var mine = me.split.my_answers = me.split.my_answers || {};
+      if (r.ok) { if (r.data.my_answers && r.data.my_answers.hasOwnProperty(q)) mine[q] = r.data.my_answers[q]; paintAnswers(); return; }
+      mine[q] = prev;
+      paintAnswers();
+      showStatus(r.data.error || 'That did not go through. Try again.');
+      if (r.status === 409) client.refresh().then(function (rr) { if (rr.ok) render(rr.data); });
+    }).catch(function () { if (seq !== srSeq[q]) return; (me.split.my_answers || {})[q] = prev; paintAnswers(); showStatus('No connection. Your tap was not saved; try again.'); });
+  }
+
+  function paintPick() {
+    var p = me.split.my_prediction;
+    Array.prototype.forEach.call(main.querySelectorAll('.pick[data-pick]'), function (b) {
+      var on = b.getAttribute('data-pick') === p;
+      b.setAttribute('aria-pressed', String(on));
+      var lock = b.querySelector('.lock'); if (lock) lock.textContent = on ? 'locked' : '';
+    });
+    ownStatus('pickStatus', SR.pickStatusText(me.split));
+  }
+  function paintAnswers() {
+    var ans = me.split.my_answers || {};
+    Array.prototype.forEach.call(main.querySelectorAll('.yn[data-q][data-v]'), function (b) {
+      var v = ans[b.getAttribute('data-q')];
+      var on = b.getAttribute('data-v') === 'yes' ? v === true : v === false;
+      b.setAttribute('aria-pressed', String(on));
+    });
+    ownStatus('answerStatus', SR.answerStatusText(me.split));
+  }
+  /** The player's own line is the status paragraph's first text node; the room's count sits in a span after it. */
+  function ownStatus(id, text) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    var t = el.firstChild;
+    if (t && t.nodeType === 3) { if (t.nodeValue !== text) t.nodeValue = text; }
+    else el.insertBefore(document.createTextNode(text), el.firstChild);
+  }
+
+  /** The 1 Hz timer tick carries the room's count while a phase is open; painted in place, never fetched. */
+  function roomProgress(ev) {
+    if (!ev.progress) return;
+    lastProgress = { id: ev.round_instance_id, progress: ev.progress };
+    paintRoomProgress();
+  }
+  function paintRoomProgress() {
+    var m = me && me.session && me.session.match;
+    if (!lastProgress || !m || lastProgress.id !== m.round_instance_id) return;
+    var p = lastProgress.progress;
+    var el = document.getElementById(p.phase === 'answer' ? 'answerStatus' : 'pickStatus');
+    if (!el) return;
+    var span = el.querySelector('.sr-roomprog');
+    if (!span) {
+      // aria-live off: inside main's polite region this count would otherwise be read out on every change.
+      span = document.createElement('span'); span.className = 'sr-roomprog'; span.setAttribute('aria-live', 'off');
+      el.appendChild(span);
+    }
+    var text = SR.progressText(p);
+    text = text ? 'Room: ' + text + '.' : '';
+    if (span.textContent !== text) span.textContent = text;
   }
 
   function updateDeskProgress(ev) {

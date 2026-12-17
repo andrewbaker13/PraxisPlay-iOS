@@ -234,13 +234,30 @@ function submitSelectedMinorityOption() {
         triggerHapticAlert(35);
     }
 
-    // Send payload over WebSocket
-    if (typeof socket !== 'undefined' && socket && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({
+    const sessionObj = (typeof playerSession !== 'undefined' && playerSession)
+        || (typeof window !== 'undefined' && window.playerSession)
+        || null;
+    const payload = {
+        player_session_id: sessionObj && sessionObj.id != null ? sessionObj.id : null,
+        option_index: chosenIdx
+    };
+
+    let sent = false;
+    if (typeof sendGameAction === 'function') {
+        sent = sendGameAction('minority_rule_submit', payload);
+    } else if (typeof websocket !== 'undefined' && websocket && websocket.readyState === WebSocket.OPEN) {
+        websocket.send(JSON.stringify({
             action: 'minority_rule_submit',
-            option_index: chosenIdx,
-            round_instance_id: window.currentRoundInstanceId || null
+            data: Object.assign({
+                round_instance_id: (typeof currentRoundInstanceId !== 'undefined' ? currentRoundInstanceId : (typeof window !== 'undefined' ? window.currentRoundInstanceId : null)) || null
+            }, payload)
         }));
+        sent = true;
+    }
+
+    if (!sent) {
+        minorityRuleState.isSubmitted = false;
+        return;
     }
 
     markMinorityRuleLocked(chosenIdx);
@@ -449,13 +466,19 @@ function handleMinorityRuleResults(message) {
     // STUDENT RESULTS VIEW
     // ─────────────────────────────────────────────────────────────
     const playerScores = message.player_scores || [];
-    const myId = (typeof myPlayerSessionId !== 'undefined' && myPlayerSessionId)
-        || (typeof window.playerSessionId !== 'undefined' && window.playerSessionId)
+    const sessionObj = (typeof playerSession !== 'undefined' && playerSession)
+        || (typeof window !== 'undefined' && window.playerSession)
         || null;
+    const myId = (sessionObj && sessionObj.id != null ? sessionObj.id : null)
+        ?? (typeof myPlayerSessionId !== 'undefined' && myPlayerSessionId ? myPlayerSessionId : null)
+        ?? (typeof window !== 'undefined' && window.playerSessionId != null ? window.playerSessionId : null);
 
     let mine = null;
     if (myId != null) {
         mine = playerScores.find(p => String(p.player_id) === String(myId));
+    }
+    if (!mine && sessionObj && sessionObj.display_name) {
+        mine = playerScores.find(p => (p.player_name || p.name || p.display_name) === sessionObj.display_name);
     }
     if (!mine && playerScores.length === 1) {
         mine = playerScores[0];

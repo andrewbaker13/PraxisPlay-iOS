@@ -166,6 +166,22 @@
         #gameArea .waiting-state,
         #gameArea .results-display {
             background: white !important;
+            color: #1e293b !important;
+        }
+
+        /* Keep final leaderboard readable on the white projector results card */
+        #gameArea .results-display .leaderboard-preview {
+            background: #f8fafc !important;
+            border: 2px solid #e2e8f0;
+            color: #1e293b !important;
+        }
+
+        #gameArea .results-display .leaderboard-preview h3 {
+            color: #1e293b !important;
+        }
+
+        #gameArea .results-display .leaderboard-preview > div {
+            border-bottom-color: #e2e8f0 !important;
         }
         
         /* Word Guess - larger letter boxes and text */
@@ -210,12 +226,21 @@
             min-height: 200px !important;
         }
         
-        .projector-mode .timer {
+        .projector-mode .timer,
+        .projector-mode #timer {
             position: relative !important;
             left: 0 !important;
             right: 0 !important;
             text-align: center !important;
             font-size: 80px !important;
+            font-variant-numeric: tabular-nums !important;
+            width: 164px !important;
+            min-width: 164px !important;
+            max-width: 164px !important;
+            flex-shrink: 0 !important;
+            box-sizing: border-box !important;
+            padding-left: 16px !important;
+            padding-right: 16px !important;
         }
         
         .projector-mode .question-text {
@@ -760,11 +785,8 @@
         }
     </script>
     
-    <script src="js/game-config.js"></script>
-    <script src="js/game-utils.js"></script>
-    
     <script>
-        // Set projector mode flag BEFORE loading game-config.js
+        // Set projector mode flag and spectator session BEFORE loading game-config.js
         window.isProjectorMode = true;
         window.projectorSettings = {
             showPlayerNames: false,
@@ -813,7 +835,12 @@
         sessionStorage.setItem('gameSession', JSON.stringify({
             room_code: roomCodeFromUrl
         }));
-        
+    </script>
+
+    <script src="js/game-config.js"></script>
+    <script src="js/game-utils.js"></script>
+    
+    <script>
         // Toggle settings
         function toggleSetting(setting) {
             if (setting === 'playerNames') {

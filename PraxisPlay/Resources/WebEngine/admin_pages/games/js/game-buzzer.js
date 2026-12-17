@@ -570,8 +570,17 @@ function displayTop3(top3) {
 function displayBuzzerResults(data) {
     // Show all ranked buzzers
     if (data.rankedBuzzers) {
-        const myPlayerId = window.playerSessionId;
-        const myBuzz = data.rankedBuzzers.find(b => b.playerId === myPlayerId);
+        let storedSession = {};
+        try {
+            storedSession = JSON.parse(sessionStorage.getItem('playerSession') || '{}');
+        } catch (_) {}
+        const myPlayerId = (typeof playerSession !== 'undefined' && playerSession && playerSession.id != null ? playerSession.id : null)
+            ?? (typeof window !== 'undefined' && window.playerSession && window.playerSession.id != null ? window.playerSession.id : null)
+            ?? (typeof window !== 'undefined' && window.playerSessionId != null ? window.playerSessionId : null)
+            ?? (storedSession && storedSession.id != null ? storedSession.id : null);
+        const myBuzz = myPlayerId != null
+            ? data.rankedBuzzers.find(b => String(b.playerId) === String(myPlayerId))
+            : null;
         
         if (myBuzz) {
             displayMyRank(myBuzz.rank);

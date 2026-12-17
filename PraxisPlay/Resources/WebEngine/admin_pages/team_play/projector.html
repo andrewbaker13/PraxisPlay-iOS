@@ -84,6 +84,7 @@
       @keyframes caret { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
       @media (prefers-reduced-motion: reduce) { .head, .head.talking, .bubble .caret { animation: none; } }
     </style>
+    <link rel="stylesheet" href="css/split-room.css">
 </head>
 <body>
 <div class="viewport" id="viewport"><div class="frame" id="frame"><div class="projector" id="projector"></div></div></div>
@@ -93,10 +94,11 @@
 <script src="../../shared/js/api-config.js"></script>
 <script src="js/team-play-client.js"></script>
 <script src="js/team-play-views.js"></script>
+<script src="js/split-room-views.js"></script>
 <script>
 (function () {
   'use strict';
-  var V = window.TeamPlayViews, TP = window.TeamPlay;
+  var V = window.TeamPlayViews, SR = window.SplitRoomViews, TP = window.TeamPlay;
   var params = new URLSearchParams(location.search);
   var room = (params.get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
   var el = document.getElementById('projector'), frame = document.getElementById('frame'), viewport = document.getElementById('viewport');
@@ -109,7 +111,7 @@
     try { TP.saveProjectorToken(sessionStorage, room, hashPt); TP.saveProjectorToken(localStorage, room, hashPt); } catch (e) {}
   }
   var projToken = room ? (hashPt || TP.loadProjectorToken(sessionStorage, room) || TP.loadProjectorToken(localStorage, room)) : null;
-  var client = null, host = null, clockTimer = null, lastKey = '', spoken = {}, runs = {};
+  var client = null, host = null, clockTimer = null, lastKey = '', spoken = {}, runs = {}, qrNode = null, lastTick = null;
   var JOIN_URL = window.TEAM_PLAY_JOIN_URL;   // from shared/js/api-config.js, the one place that knows local from production
 
   function fit() {
@@ -202,13 +204,16 @@
   }
   function onEvent(ev) {
     if (ev.type === 'view') render(ev.data);
-    else if (ev.type === 'timer') updateClock();
+    else if (ev.type === 'timer') { lastTick = ev; updateClock(); }
     else if (ev.type === 'desk_progress') updateDesk(ev);
-    else if (ev.type === 'roster' && host) { host.teams = ev.teams; host.player_count = ev.player_count; if (screenOf(host) === 'join') render(host); }
+    else if (ev.type === 'roster' && host) { host.teams = ev.teams; host.player_count = ev.player_count; if (screenOf(host) === 'join' || screenOf(host) === 'sr:join') render(host); }
     else if (ev.type === 'room_gone') { notice.hidden = false; notice.innerHTML = '<div><h1>This room has closed.</h1></div>'; }
   }
 
+  function isSplit(h) { return !!h && h.game_type === SR.GAME; }
+  /** The screen key per game: Brief Relay's states, or Split the Room's screens prefixed so they never collide. */
   function screenOf(h) {
+    if (isSplit(h)) return 'sr:' + SR.projScreenFor(h);
     if (!h.match || h.status === 'waiting') return 'join';
     return h.match.state;
   }
@@ -298,18 +303,39 @@
   function render(h) {
     host = h;
     var screen = screenOf(h);
-    var k = screen + ':' + (h.match ? h.match.current_round + ':' + (h.match.reveal_step || 0) + ':' + (h.match.round_instance_id || '') : '') + ':' + (h.player_count || 0) + ':' + JSON.stringify((h.teams || []).map(function (t) { return [t.players, t.score]; }));
-    if (k === lastKey) { updateDesks(h); return; }
+    var k = screen + ':' + (h.match ? h.match.current_round + ':' + (h.match.phase || '') + ':' + (h.match.reveal_step || 0) + ':' + (h.match.round_instance_id || '') : '') + ':' + (h.player_count || 0) + ':' + JSON.stringify((h.teams || []).map(function (t) { return [t.players, t.score]; }));
+    if (k === lastKey) { if (!isSplit(h)) updateDesks(h); return; }
     lastKey = k;
-    el.innerHTML = (screens[screen] || screens.join)(h);
+    el.classList.toggle('sr-proj', isSplit(h));
+    el.innerHTML = isSplit(h) ? splitScreen(h) : (screens[screen] || screens.join)(h);
     fit();
-    if (screen === 'join') drawQr();
+    if (screen === 'join' || screen === 'sr:join') drawQr(0);
     attachHeads();
     var bubble = el.querySelector('[data-bubble]');
     if (bubble) { var key = bubble.getAttribute('data-bubble'); if (!spoken[key]) { spoken[key] = true; speak(key); } else { bubble.innerHTML = bubble.getAttribute('data-lines').split('|').map(function (l) { return '<p>' + V.esc(l) + '</p>'; }).join(''); } }
     if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
-    if (screen === 'round') { updateClock(); clockTimer = setInterval(updateClock, 500); }
+    if (screen === 'round' || screen === 'sr:phase') { updateClock(); clockTimer = setInterval(updateClock, 500); }
   }
+
+  // ---- split the room: begin. Counts and paths only: nothing in this block may read who anyone is, nor the
+  // roster (tests/team-play-projector.test.js reads this block and fails if it does).
+  function splitScreen(h) {
+    var left = h.match && h.match.round_ends_at ? client.secondsLeft(h.match.round_ends_at) : null;
+    return SR.renderProjector(h, { joinUrl: JOIN_URL, clock: V.formatClock(left), pct: ringPct(h, left), step: h.match ? h.match.reveal_step || 0 : 0 });
+  }
+  function ringPct(h, left) {
+    var limit = h.match && h.match.round_time_limit;
+    return limit ? Math.max(0, Math.min(100, 100 * (left || 0) / limit)) : 100;
+  }
+  /** The room's count from the timer tick, painted in place; a tick for another round instance is ignored. */
+  function paintProgress() {
+    var box = document.getElementById('progress');
+    if (!box || !lastTick || !lastTick.progress || !host || !host.match) return;
+    if (lastTick.round_instance_id !== host.match.round_instance_id) return;
+    var text = SR.progressText(lastTick.progress);
+    if (box.textContent !== text) box.textContent = text;
+  }
+  // ---- split the room: end
 
   function updateDesks(h) {
     if (!h.host || !h.host.desks) return;
@@ -340,12 +366,19 @@
     var clock = document.getElementById('clock'), ring = document.getElementById('ring');
     if (clock) clock.textContent = V.formatClock(left);
     if (ring && host.match.round_time_limit) ring.style.setProperty('--pct', Math.max(0, Math.min(100, 100 * (left || 0) / host.match.round_time_limit)) + '%');
+    if (isSplit(host)) paintProgress();
   }
 
-  function drawQr() {
+  /** The QR is drawn once into a node of its own and moved into each join screen, so re-renders never redraw it. */
+  function drawQr(attempt) {
     var box = document.getElementById('qr');
-    if (!box || typeof QRCode === 'undefined') return;
-    try { new QRCode(box, { text: JOIN_URL + '?room=' + room, width: 150, height: 150, correctLevel: QRCode.CorrectLevel.M }); } catch (e) {}
+    if (!box) return;
+    if (!qrNode) {
+      if (typeof QRCode === 'undefined') { if (attempt < 40) setTimeout(function () { drawQr(attempt + 1); }, 250); return; }
+      qrNode = document.createElement('div');
+      try { new QRCode(qrNode, { text: JOIN_URL + '?room=' + room, width: 150, height: 150, correctLevel: QRCode.CorrectLevel.M }); } catch (e) { qrNode = null; return; }
+    }
+    box.appendChild(qrNode);
   }
 
   function attachHeads() {
